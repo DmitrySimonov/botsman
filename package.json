@@ -10,7 +10,7 @@
   "keywords": ["claude-code", "codex", "skill", "backlog", "planning", "tasks", "team", "adr", "agents"],
   "type": "module",
   "bin": { "botsman": "dist/botsman.mjs" },
-  "files": ["dist", "src", "templates", "skills", ".claude-plugin", "CHANGELOG.md", "SECURITY.md"],
+  "files": ["dist", "src", "templates", "skills", "docs", ".claude-plugin", "CHANGELOG.md", "SECURITY.md"],
   "engines": { "node": ">=22.18" },
   "scripts": {
     "build": "node scripts/build.mjs",

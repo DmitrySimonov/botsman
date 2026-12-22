@@ -1,0 +1,37 @@
+# How botsman works
+
+```mermaid
+flowchart LR
+  DI["/botsman discuss E<br/>gray areas settled"] --> B["/botsman breakdown<br/>planners in parallel, staged, applied on a yes"]
+  B --> N["/botsman next"]
+  N --> T["/botsman take ID<br/>gate, decisions, branch, draft PR, plan"]
+  T --> W["code by hand,<br/>or /botsman build ID"]
+  W --> D["/botsman done ID<br/>evidence, gate, status done"]
+  D --> R["PR reviewed and merged<br/>the merge closes the task"]
+  R --> N
+  R -. "last task of the epic" .-> V["/botsman verify E"]
+```
+
+- **Epics and tasks are files.** One folder per epic, one Markdown file per task, with a YAML header the script reads: what blocks it, which decisions it waits on, which modules it touches, what it produces and consumes.
+- **A task stores only `todo`, `done` or `dropped`.** Blocked, ready, waiting on a decision, stale, in progress and in review are computed from the links, the branches and the pull requests.
+- **Decisions are files too**, with numbered consequences that tasks cite (`ADR-006/C1`). Only a decided decision is a spec. A task that needs an open one waits, or builds with marked placeholders.
+- **Every acceptance criterion has a trace and a verify method**, and at `done` an evidence line under it.
+- **Four gates**: no breakdown before a discussion, no claim on a task that is not ready, no code before an approved plan that covers every criterion, no `done` without evidence.
+- **A short lane for small work.** A task with `size: small` skips the plan and the agent pod and gets one review round; the evidence gate stays. `/botsman add` puts a bug or a chore into a backlog epic without a breakdown.
+- **A board without a server.** `botsman board` writes one HTML page: tasks in columns by computed state, filters, and an inbox of what waits on which person. `botsman inbox` prints the same list in the terminal.
+- **Claims do not rot.** A claim with no activity for a week shows up as idle in `next` and `standup`, and can be taken over on the same branch once its holder agrees.
+- **The build loop**: an implementer works the plan test first, one commit per step, and keeps a ledger in the plan file. Fresh reviewers check the diff against a generated review pack, within the round limits in the config. Judgment calls become rulings; architectural ones become decisions before the task is done.
+
+The full description, with the file formats, is in [`templates/docs/README.md`](../templates/docs/README.md), which `init` copies into the project.
+
+## Compared with other tools
+
+How it compares, as we read the other projects' documentation in December 2026 (corrections are welcome):
+
+| | Backlog with dependencies | Where state lives | Claiming a task | Gates | Agent build and review |
+|---|---|---|---|---|---|
+| **botsman** | Epics and tasks, whole scope | Computed from files, branches and pull requests | Branch and draft pull request | Four, enforced by the script | Implementer, two or more fresh reviewers, epic verifier |
+| GSD | Phases of one milestone | Written to state files | — | Verification step per phase | Yes, in waves |
+| Superpowers | One plan at a time | Plan files | — | Skill discipline | Yes, per task |
+| Backlog.md | Tasks with dependencies | Status stored in each file | Assignee field | Definition-of-Done check | — |
+| beads | Dependency graph | A Dolt database | Atomic claim | — | — |
