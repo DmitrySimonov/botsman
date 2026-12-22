@@ -1,0 +1,68 @@
+// bosun settings. A key you remove falls back to its default; `bosun config` prints the merged result.
+// Lines that start with // are comments. Patterns are regular expressions without capturing groups.
+{
+  "project": { "name": "My project" },
+  "paths": {
+    "delivery": "docs/delivery",
+    "decisions": "docs/decisions",
+    "architecture": "docs/architecture",
+    "criteria": "docs/delivery/sources/criteria.tsv"
+  },
+  "git": { "base": "main", "remote": "origin", "branch_prefix": "task/" },
+  "ids": {
+    "task": "[A-Z]+-\\d+",
+    "question_prefix": "Q",
+    "decision_epic": ""
+  },
+  "decisions": {
+    "kinds": {
+      "engineering": { "ids": ["ADR-\\d+"] }
+    },
+    "new_prefix": "ADR"
+  },
+  "requirements": {
+    "name": "requirements",
+    "criterion_id": "\\d+\\.\\d+",
+    "traces": []
+  },
+  "refs": { "file": "\\d\\d", "section_mark": "§" },
+  "modules": [],
+  "scope": { "broad": [] },
+  "vocab": {
+    "kinds": ["decision", "spike", "code", "infra", "test", "ops", "design"],
+    "areas": ["backend", "frontend", "infra", "data", "qa", "product"],
+    "artifact_kinds": ["contract", "endpoint", "table", "event", "job", "config", "lib", "component", "page", "fixture", "infra", "doc"]
+  },
+  "language": { "title": "Product language", "forbidden": [], "preferred": [] },
+  "gates": {
+    "discuss": true,
+    "plan": true,
+    "evidence": true,
+    "decision_coverage": true,
+    "rulings": true,
+    "epic_verification": true
+  },
+  "plan_kinds": ["code", "infra", "test", "ops"],
+  "breakdown": { "parallel": 3 },
+  "build": { "review_rounds": 3, "fix_attempts": 2 },
+  "models": {
+    "orchestrator": "inherit",
+    "planner": "inherit",
+    "specialist": "inherit",
+    "implementer": "inherit",
+    "reviewer": "inherit",
+    "second_reviewer": "inherit",
+    "verifier": "inherit",
+    "fallback": "",
+    "effort": ""
+  },
+  "session_start": { "enabled": true, "github": false },
+  "standup": { "since": "24h" },
+  "linear": {
+    "team": "",
+    "repo_url": "",
+    "label": "bosun",
+    "states": { "waiting": "Backlog", "ready": "Todo", "progress": "In Progress", "review": "In Review", "done": "Done", "dropped": "Canceled" },
+    "users": {}
+  }
+}

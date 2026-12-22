@@ -1,0 +1,53 @@
+# Mirrors the delivery plan to Linear (repo → Linear, one way): `node tools/bosun/bosun.ts sync linear`.
+# Needs the repository secret LINEAR_API_KEY; without it the job is skipped. Settings: .bosun/config.json, "linear".
+# Written by `bosun init --linear`: the base branch and the task-branch prefix below come from the config at that time.
+# There is no schedule: the board catches up on the next event that can move a card, or on a run by hand.
+name: Linear sync
+
+on:
+  push:
+    branches: [__BASE__]
+  pull_request:
+    types: [opened, reopened, ready_for_review, converted_to_draft, closed]
+  create:
+  delete:
+  workflow_dispatch:
+
+concurrency:
+  group: linear-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  sync:
+    # Only task branches and their pull requests move a card. A job skipped by its condition is not billed, and
+    # create and delete events cannot be filtered by branch in the trigger.
+    if: >-
+      contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
+      || (github.event_name == 'pull_request' && startsWith(github.event.pull_request.head.ref, '__TASK_BRANCHES__'))
+      || (contains(fromJSON('["create", "delete"]'), github.event_name) && github.event.ref_type == 'branch'
+      && startsWith(github.event.ref, '__TASK_BRANCHES__'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Skip without a key
+        if: env.LINEAR_API_KEY == ''
+        run: echo "::notice::LINEAR_API_KEY is not set in the repository secrets, so the Linear sync is skipped."
+      - uses: actions/checkout@v4
+        if: env.LINEAR_API_KEY != ''
+        with:
+          ref: __BASE__
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        if: env.LINEAR_API_KEY != ''
+        with:
+          node-version: 22
+      - name: Sync to Linear
+        if: env.LINEAR_API_KEY != ''
+        run: node tools/bosun/bosun.ts sync linear

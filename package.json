@@ -1,0 +1,11 @@
+{
+  "name": "bosun",
+  "version": "0.1.0",
+  "description": "A delivery skill for Claude Code: tasks, gates, decisions and agent pods, driven by one script with no dependencies.",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  }
+}

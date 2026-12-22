@@ -1,0 +1,2419 @@
+#!/usr/bin/env node
+// bosun: the deterministic half of the `bosun` skill for Claude Code.
+// Reads the delivery and decision folders of a project, builds the task graph, computes states,
+// checks the format, enforces the gates, ranks the next tasks, and writes the
+// briefs and summaries the skill and its agents read.
+// Everything project-specific comes from .bosun/config.json.
+// No dependencies: runs with `node <path>/bosun.ts <command>` on Node 22.18+.
+
+import { readFileSync, writeFileSync, readdirSync, existsSync, statSync, mkdirSync, rmSync, cpSync } from 'node:fs';
+import { join, basename, relative, dirname } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+
+const [cmd, ...args] = process.argv.slice(2);
+const VALUE_FLAGS = /^--(since|for|add|ruling|promote|to|staging|name|base)$/;
+const positional = args.filter((a, i) => !a.startsWith('-') && !(i > 0 && VALUE_FLAGS.test(args[i - 1])));
+const optVal = (flag: string) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
+
+// ---------- paths ----------
+
+const SCRIPT = fileURLToPath(import.meta.url);
+
+// The project root is the nearest folder, from the working directory up, that holds .bosun/config.json.
+// A script copied into a project (tools/bosun/bosun.ts) also finds the project it lives in.
+function findRoot(starts: string[]): string | null {
+  for (const start of starts) {
+    let dir = start;
+    for (;;) {
+      if (existsSync(join(dir, '.bosun', 'config.json'))) return dir;
+      const up = dirname(dir);
+      if (up === dir) break;
+      dir = up;
+    }
+  }
+  return null;
+}
+const NO_PROJECT = !cmd || cmd === 'help' || cmd === '--help' || cmd === '-h';
+const FOUND = cmd === 'init' ? process.cwd() : findRoot([process.cwd(), join(dirname(SCRIPT), '..', '..')]);
+if (!FOUND && !NO_PROJECT) {
+  console.error('No .bosun/config.json here or in any folder above. Run `bosun init` in the project first.');
+  process.exit(1);
+}
+const ROOT = FOUND ?? process.cwd();
+const DOT = join(ROOT, '.bosun');
+const CONFIG_FILE = join(DOT, 'config.json');
+const WORK_DIR = join(DOT, 'work');           // local: briefs and review packs
+const STAGING_DIR = join(DOT, 'staging');     // local: parallel breakdown output before it is applied
+
+// ---------- config (.bosun/config.json; a missing key means the default) ----------
+
+interface DecisionKind { ids: string[]; answered_by?: string }
+
+const DEFAULT_CONFIG = {
+  project: { name: '' },
+  paths: {
+    delivery: 'docs/delivery',                       // epics/, questions/, _templates/, README.md
+    decisions: 'docs/decisions',                     // one subfolder per decision kind
+    architecture: 'docs/architecture',               // the documents that task `refs` cite
+    criteria: 'docs/delivery/sources/criteria.tsv',  // requirement criteria, optional
+  },
+  git: { base: 'main', remote: 'origin', branch_prefix: 'task/' },
+  ids: {
+    task: '[A-Z]+-\\d+',      // regex source of a task ID
+    question_prefix: 'Q',     // Q-001
+    decision_epic: '',        // the epic that holds decision and spike tasks, if the project has one
+  },
+  decisions: {
+    // folder name under paths.decisions → the ID patterns of that kind (regex sources, no capturing groups)
+    kinds: { engineering: { ids: ['ADR-\\d+'] } } as Record<string, DecisionKind>,
+    new_prefix: 'ADR',        // prefix of a decision created during the work: ADR-001
+  },
+  requirements: {
+    name: 'requirements',           // how the requirements document is called in output: "PRD", "spec"
+    criterion_id: '\\d+\\.\\d+',    // regex source of a criterion ID in the criteria file and in AC traces
+    traces: [] as string[],         // more AC trace forms the project accepts (regex sources)
+  },
+  refs: { file: '\\d\\d', section_mark: '§' },   // a task ref "01 §4 Title": file prefix, mark, section number
+  modules: [] as string[],          // when not empty, `touches`, epic `modules` and decision `scope` must use these names
+  scope: { broad: [] as string[] },
+  vocab: {
+    kinds: ['decision', 'spike', 'code', 'infra', 'test', 'ops', 'design'],
+    areas: ['backend', 'frontend', 'infra', 'data', 'qa', 'product'],
+    artifact_kinds: ['contract', 'endpoint', 'table', 'event', 'job', 'config', 'lib', 'component', 'page', 'fixture', 'infra', 'doc'],
+    vague: [
+      '\\bcorrectly\\b', '\\bproperly\\b', '\\bappropriate(ly)?\\b', '\\buser[- ]friendly\\b',
+      '\\bfast\\b', '\\bquickly\\b', '\\betc\\.?', '\\bas needed\\b', '\\bshould work\\b',
+      '\\bworks?\\s+as expected\\b', '\\bseamless(ly)?\\b', '\\brobust\\b',
+    ],
+  },
+  language: { title: 'Product language', forbidden: [] as string[], preferred: [] as string[] },
+  gates: { discuss: true, plan: true, evidence: true, decision_coverage: true, rulings: true, epic_verification: true },
+  plan_kinds: ['code', 'infra', 'test', 'ops'],
+  breakdown: { parallel: 3 },
+  build: { review_rounds: 3, fix_attempts: 2 },
+  models: {
+    orchestrator: 'inherit', planner: 'inherit', specialist: 'inherit', implementer: 'inherit',
+    reviewer: 'inherit', second_reviewer: 'inherit', verifier: 'inherit', fallback: '', effort: '',
+  },
+  session_start: { enabled: true, github: false },
+  standup: { since: '24h' },
+  linear: {
+    team: '',
+    repo_url: '',
+    label: 'bosun',
+    states: { waiting: 'Backlog', ready: 'Todo', progress: 'In Progress', review: 'In Review', done: 'Done', dropped: 'Canceled' },
+    users: {} as Record<string, string>,
+  },
+};
+type Config = typeof DEFAULT_CONFIG;
+
+function deepMerge(a: any, b: any): any {
+  if (b === undefined) return a;
+  const obj = (x: any) => x && typeof x === 'object' && !Array.isArray(x);
+  if (obj(a) && obj(b)) { const o: any = { ...a }; for (const k of Object.keys(b)) o[k] = deepMerge(a[k], b[k]); return o; }
+  return b;
+}
+const stripJsonComments = (text: string) => text.split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
+function loadConfig(): Config {
+  if (!existsSync(CONFIG_FILE)) return DEFAULT_CONFIG;
+  try {
+    const own = JSON.parse(stripJsonComments(readFileSync(CONFIG_FILE, 'utf8')));
+    const cfg: Config = deepMerge(DEFAULT_CONFIG, own);
+    // The project's decision kinds replace the default one instead of adding to it.
+    if (own.decisions?.kinds) cfg.decisions = { ...cfg.decisions, kinds: own.decisions.kinds };
+    return cfg;
+  } catch (e: any) {
+    console.error(`.bosun/config.json: ${e.message}. Using the defaults.`);
+    return DEFAULT_CONFIG;
+  }
+}
+const CFG = loadConfig();
+
+const cleanPath = (p: string) => p.replace(/^\.\//, '').replace(/\/+$/, '');
+const DELIVERY_REL = cleanPath(CFG.paths.delivery);
+const DECISIONS_REL = cleanPath(CFG.paths.decisions);
+const DELIVERY = join(ROOT, DELIVERY_REL);
+const EPICS_DIR = join(DELIVERY, 'epics');
+const QUESTIONS_DIR = join(DELIVERY, 'questions');
+const DECISIONS_DIR = join(ROOT, DECISIONS_REL);
+const ARCH_DIR = join(ROOT, CFG.paths.architecture);
+const CRITERIA_FILE = join(ROOT, CFG.paths.criteria);
+// How to call this script from the project root, for the messages it prints.
+const SELF = relative(ROOT, SCRIPT).startsWith('..') ? SCRIPT : relative(ROOT, SCRIPT);
+const RUN = `node ${SELF}`;
+
+// ---------- vocabularies ----------
+
+const KINDS = CFG.vocab.kinds;
+const AREAS = CFG.vocab.areas;
+const TASK_STATUS = ['todo', 'done', 'dropped'];
+const DECISION_STATUS = ['open', 'proposed', 'decided', 'superseded', 'rejected'];
+const QUESTION_STATUS = ['open', 'answered', 'promoted'];
+const VERIFY = ['unit', 'integration', 'e2e', 'contract', 'manual', 'review', 'doc'];
+// Which evidence proves which verify method.
+const EVIDENCE_FOR: Record<string, string[]> = {
+  unit: ['test', 'ci'], integration: ['test', 'ci'], e2e: ['test', 'ci'], contract: ['test', 'ci'],
+  manual: ['manual'], review: ['review'], doc: ['doc'],
+};
+const ARTIFACT_KINDS = CFG.vocab.artifact_kinds;
+const NEGATIVE = /\b(refus\w*|reject\w*|denied|cannot|never|not|no|nothing|neither|none|fails?|throws?|ignored|unchanged|rolls? back)\b/i;
+
+// ---------- tiny YAML frontmatter parser ----------
+// Supports: `key: scalar`, `key: [a, b]`, `key: null`, quoted strings,
+// block lists (`key:` then `  - item`), and `# comments`.
+
+type FM = Record<string, any>;
+
+function stripComment(s: string): string {
+  let q: string | null = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) { if (c === q) q = null; continue; }
+    if (c === '"' || c === "'") { q = c; continue; }
+    if (c === '#' && (i === 0 || /\s/.test(s[i - 1]))) return s.slice(0, i);
+  }
+  return s;
+}
+
+function scalar(raw: string): any {
+  const s = raw.trim();
+  if (s === '' || s === 'null' || s === '~') return null;
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) return s.slice(1, -1);
+  if (s.startsWith('[') && s.endsWith(']')) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    const out: string[] = [];
+    let cur = '', q: string | null = null;
+    for (const c of inner) {
+      if (q) { if (c === q) q = null; else cur += c; continue; }
+      if (c === '"' || c === "'") { q = c; continue; }
+      if (c === ',') { out.push(cur.trim()); cur = ''; continue; }
+      cur += c;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+  return s;
+}
+
+function parseDoc(text: string): { fm: FM; body: string } {
+  if (!text.startsWith('---\n')) return { fm: {}, body: text };
+  const end = text.indexOf('\n---', 4);
+  if (end < 0) throw new Error('unterminated frontmatter');
+  const head = text.slice(4, end);
+  const body = text.slice(text.indexOf('\n', end + 1) + 1);
+  const fm: FM = {};
+  let listKey: string | null = null;
+  for (const rawLine of head.split('\n')) {
+    const line = stripComment(rawLine).replace(/\s+$/, '');
+    if (!line.trim()) continue;
+    const item = line.match(/^\s+-\s+(.*)$/);
+    if (item && listKey) { fm[listKey].push(scalar(item[1])); continue; }
+    const kv = line.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
+    if (!kv) throw new Error(`cannot parse frontmatter line: ${rawLine}`);
+    if (kv[2] === '') { fm[kv[1]] = []; listKey = kv[1]; } else { fm[kv[1]] = scalar(kv[2]); listKey = null; }
+  }
+  return { fm, body };
+}
+
+const list = (v: any): string[] => (v == null ? [] : Array.isArray(v) ? v.map(String) : [String(v)]);
+const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const today = () => new Date().toISOString().slice(0, 10);
+const nowStamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
+
+// ---------- patterns built from the config ----------
+
+function configRe(what: string, source: string, flags = ''): RegExp {
+  try { return new RegExp(source, flags); } catch (e: any) {
+    console.error(`.bosun/config.json: ${what} is not a valid pattern (${e.message}).`);
+    process.exit(1);
+  }
+}
+const TASK_ID = CFG.ids.task;
+const BRANCH = CFG.git.branch_prefix;
+const Q_PREFIX = CFG.ids.question_prefix;
+const NEW_DEC = CFG.decisions.new_prefix;
+const REQ = CFG.requirements.name;
+const LABEL = CFG.linear.label;
+const DEC_PATTERNS = Object.values(CFG.decisions.kinds).flatMap(k => k.ids ?? []);
+// One alternation that matches any decision ID of the project (nothing, when no kind is configured).
+const DEC_SRC = DEC_PATTERNS.length ? DEC_PATTERNS.map(s => `(?:${s})`).join('|') : '(?!)';
+const DECISION_RE = configRe('decisions.kinds', `^(?:${DEC_SRC})$`);
+const DEC_TRACE_RE = new RegExp(`^(${DEC_SRC})(?:/(C\\d+))?$`);
+const TASK_RE = configRe('ids.task', `^(?:${TASK_ID})$`);
+const TASK_FILE_RE = new RegExp(`^(${TASK_ID})-`);
+const BRANCH_RE = new RegExp(`^${escRe(BRANCH)}(${TASK_ID})`);
+const CRITERION_RE = configRe('requirements.criterion_id', `^(?:${CFG.requirements.criterion_id})$`);
+const EXTRA_TRACES = CFG.requirements.traces.map((s, i) => configRe(`requirements.traces[${i}]`, `^(?:${s})$`));
+const VAGUE = CFG.vocab.vague.map((s, i) => configRe(`vocab.vague[${i}]`, s, 'i'));
+const REF_RE = configRe('refs', `^(${CFG.refs.file})(?:\\s+${escRe(CFG.refs.section_mark)}\\s*([\\d.]+)(?:[–-][\\d.]+)?)?(?:\\s+(.+))?$`);
+const isDecisionId = (s: string) => DECISION_RE.test(s);
+// The decision kind (folder) a newly created decision goes to.
+const NEW_DEC_KIND = Object.entries(CFG.decisions.kinds).find(([, k]) => (k.ids ?? []).some(p => new RegExp(`^(?:${p})$`).test(`${NEW_DEC}-001`)))?.[0] ?? Object.keys(CFG.decisions.kinds)[0] ?? '';
+const answeredBy = (kind: string | undefined) => (kind ? CFG.decisions.kinds[kind]?.answered_by : undefined);
+
+// The text of a `## Title` section (up to the next `## `), or null.
+function section(body: string, title: string): string | null {
+  const lines = body.split('\n');
+  const re = new RegExp(`^##\\s+${escRe(title)}\\b`, 'i');
+  const i = lines.findIndex(l => re.test(l));
+  if (i < 0) return null;
+  let j = i + 1;
+  while (j < lines.length && !/^##\s/.test(lines[j])) j++;
+  return lines.slice(i + 1, j).join('\n').trim();
+}
+
+// ---------- staging overlay ----------
+// Parallel breakdown agents write into .bosun/staging/<KEY>/ using the repo's own paths.
+// With --staging, those files are read on top of the real ones (a staged file wins).
+
+let STAGES: string[] = [];
+
+function stageKeys(): string[] {
+  if (!existsSync(STAGING_DIR)) return [];
+  return readdirSync(STAGING_DIR).filter(n => !n.startsWith('.') && statSync(join(STAGING_DIR, n)).isDirectory()).sort();
+}
+function overlay(dir: string): string[] { return [dir, ...STAGES.map(s => join(STAGING_DIR, s, relative(ROOT, dir)))]; }
+function mdFiles(dir: string): string[] {
+  const byName = new Map<string, string>();
+  for (const d of overlay(dir)) {
+    if (!existsSync(d)) continue;
+    for (const n of readdirSync(d)) if (n.endsWith('.md') && statSync(join(d, n)).isFile()) byName.set(n, join(d, n));
+  }
+  return [...byName.keys()].sort().map(n => byName.get(n)!);
+}
+function subdirs(dir: string): string[] {
+  const s = new Set<string>();
+  for (const d of overlay(dir)) {
+    if (!existsSync(d)) continue;
+    for (const n of readdirSync(d)) if (statSync(join(d, n)).isDirectory()) s.add(n);
+  }
+  return [...s].sort();
+}
+
+// ---------- model ----------
+
+interface AC { n: number; done: boolean; trace: string[]; verify: string[]; text: string; struck: boolean; line: number; evidence: string[] }
+interface Task {
+  id: string; title: string; epic: string; kind: string; area: string; status: string; owner: string | null;
+  blockedBy: { id: string; contract: boolean }[]; waitsOn: string[]; placeholders: string[]; questions: string[];
+  decisions: string[]; settles: string[]; related: string[]; touches: string[]; criteria: string[]; refs: string[];
+  produces: string[]; consumes: string[];
+  contract: string | null; decisionsSynced: string | null;
+  ac: AC[]; file: string; dir: string; fm: FM; body: string;
+}
+interface Epic {
+  id: string; title: string; prefix: string; dependsOn: string[]; groups: string[]; modules: string[];
+  discussed: string | null; verified: string | null; file: string; dir: string; body: string;
+}
+interface Decision { id: string; title: string; kind: string; status: string; parent: string | null; date: string | null; scope: string[]; supersededBy: string | null; consequences: string[]; file: string }
+interface Question { id: string; title: string; status: string; ask: string; blocks: string[]; file: string }
+interface Criterion { group: string; part: string; groupTitle: string; id: string; text: string }
+
+interface Problem { level: 'error' | 'warn'; where: string; msg: string }
+const problems: Problem[] = [];
+const err = (where: string, msg: string) => problems.push({ level: 'error', where, msg });
+const warn = (where: string, msg: string) => problems.push({ level: 'warn', where, msg });
+const rel = (f: string) => relative(ROOT, f);
+
+function parseAC(body: string, where: string): AC[] {
+  const lines = body.split('\n');
+  const start = lines.findIndex(l => /^##\s+Acceptance criteria/i.test(l));
+  if (start < 0) return [];
+  const out: AC[] = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^##\s/.test(l)) break;
+    const m = l.match(/^- \[( |x)\] (~~)?\*\*AC(\d+)\*\*\s*·\s*([^·]+?)\s*·\s*([^—]+?)\s*(?:—\s*(.*))?$/);
+    if (!m) {
+      if (/^- \[[ x]\]/.test(l)) err(where, `AC line does not match "- [ ] **ACn** · trace · verify — text": ${l.slice(0, 80)}`);
+      continue;
+    }
+    let text = m[6] ?? '';
+    const evidence: string[] = [];
+    let j = i + 1;
+    while (j < lines.length && /^ {2,}\S/.test(lines[j])) {
+      const c = lines[j].trim();
+      if (c.startsWith('→')) evidence.push(c.slice(1).trim());
+      else text += (text ? '\n' : '') + c;
+      j++;
+    }
+    out.push({
+      n: Number(m[3]), done: m[1] === 'x', struck: !!m[2], line: i, evidence,
+      trace: m[4].split(',').map(s => s.trim()).filter(Boolean),
+      verify: m[5].split(/[,|]/).map(s => s.trim()).filter(Boolean),
+      text: text.replace(/~~$/, ''),
+    });
+  }
+  return out;
+}
+
+const isMetaFile = (f: string) => /^[A-Z][A-Z_-]*\.md$/.test(basename(f)); // EPIC.md, VERIFICATION.md
+
+function loadTasks(): { tasks: Map<string, Task>; epics: Map<string, Epic> } {
+  const tasks = new Map<string, Task>();
+  const epics = new Map<string, Epic>();
+  for (const dirName of subdirs(EPICS_DIR)) {
+    const dir = join(EPICS_DIR, dirName);
+    const files = mdFiles(dir);
+    const epicFile = files.find(f => basename(f) === 'EPIC.md');
+    if (!epicFile) { err(rel(dir), 'epic folder has no EPIC.md'); continue; }
+    const { fm, body } = parseDoc(readFileSync(epicFile, 'utf8'));
+    const epic: Epic = {
+      id: fm.id, title: fm.title, prefix: fm.prefix, dependsOn: list(fm.depends_on), groups: list(fm.criteria_groups),
+      modules: list(fm.modules), discussed: fm.discussed ? String(fm.discussed) : null, verified: fm.verified ? String(fm.verified) : null,
+      file: epicFile, dir, body,
+    };
+    if (!epic.id || !dirName.startsWith(epic.id + '-')) err(rel(epicFile), `epic id "${epic.id}" does not match folder "${dirName}"`);
+    epics.set(epic.id, epic);
+    for (const f of files) {
+      if (isMetaFile(f)) continue;
+      const where = rel(f);
+      let parsed;
+      try { parsed = parseDoc(readFileSync(f, 'utf8')); } catch (e: any) { err(where, e.message); continue; }
+      const { fm: t, body: tb } = parsed;
+      const task: Task = {
+        id: t.id, title: t.title, epic: t.epic, kind: t.kind, area: t.area, status: t.status, owner: t.owner ?? null,
+        blockedBy: list(t.blocked_by).map(b => ({ id: b.replace(/#contract$/, ''), contract: b.endsWith('#contract') })),
+        waitsOn: list(t.waits_on), placeholders: list(t.placeholders), questions: list(t.questions),
+        decisions: list(t.decisions), settles: list(t.settles), related: list(t.related), touches: list(t.touches), criteria: list(t.criteria), refs: list(t.refs),
+        produces: list(t.produces), consumes: list(t.consumes),
+        contract: t.contract ?? null, decisionsSynced: t.decisions_synced ? String(t.decisions_synced) : null,
+        ac: parseAC(tb, where), file: f, dir, fm: t, body: tb,
+      };
+      if (!task.id) { err(where, 'missing id'); continue; }
+      if (!basename(f).startsWith(task.id + '-')) err(where, `file name must start with "${task.id}-"`);
+      if (tasks.has(task.id)) err(where, `duplicate task id ${task.id}`);
+      tasks.set(task.id, task);
+    }
+  }
+  return { tasks, epics };
+}
+
+function loadDecisions(): Map<string, Decision> {
+  const out = new Map<string, Decision>();
+  for (const sub of Object.keys(CFG.decisions.kinds)) {
+    for (const f of mdFiles(join(DECISIONS_DIR, sub))) {
+      const where = rel(f);
+      let parsed;
+      try { parsed = parseDoc(readFileSync(f, 'utf8')); } catch (e: any) { err(where, e.message); continue; }
+      const { fm, body } = parsed;
+      const consequences = [...body.matchAll(/^- \*\*(C\d+)\*\*/gm)].map(m => m[1]);
+      const d: Decision = { id: fm.id, title: fm.title, kind: fm.kind, status: fm.status, parent: fm.parent ?? null, date: fm.date ? String(fm.date) : null, scope: list(fm.scope), supersededBy: fm.superseded_by ?? null, consequences, file: f };
+      if (!d.id) { err(where, 'missing id'); continue; }
+      if (!basename(f).startsWith(d.id + '-')) err(where, `file name must start with "${d.id}-"`);
+      if (d.kind !== sub) err(where, `kind "${d.kind}" but the file is in ${sub}/`);
+      if (!(CFG.decisions.kinds[sub].ids ?? []).some(p => new RegExp(`^(?:${p})$`).test(d.id))) err(where, `id "${d.id}" does not match the ID patterns of ${sub} decisions (config decisions.kinds)`);
+      if (!DECISION_STATUS.includes(d.status)) err(where, `status must be one of ${DECISION_STATUS.join(', ')}`);
+      if (out.has(d.id)) err(where, `duplicate decision id ${d.id}`);
+      out.set(d.id, d);
+    }
+  }
+  return out;
+}
+
+function loadQuestions(): Map<string, Question> {
+  const out = new Map<string, Question>();
+  for (const f of mdFiles(QUESTIONS_DIR)) {
+    const where = rel(f);
+    const { fm } = parseDoc(readFileSync(f, 'utf8'));
+    const q: Question = { id: fm.id, title: fm.title, status: fm.status, ask: fm.ask, blocks: list(fm.blocks), file: f };
+    if (!QUESTION_STATUS.includes(q.status)) err(where, `status must be one of ${QUESTION_STATUS.join(', ')}`);
+    if (out.has(q.id)) err(where, `duplicate question id ${q.id}`);
+    out.set(q.id, q);
+  }
+  return out;
+}
+
+function loadCriteria(): Map<string, Criterion> {
+  const out = new Map<string, Criterion>();
+  if (!existsSync(CRITERIA_FILE)) return out;
+  // Tab-separated: group, part, group title, criterion ID, text. Lines starting with # are comments.
+  for (const line of readFileSync(CRITERIA_FILE, 'utf8').split('\n')) {
+    if (!line.trim() || line.startsWith('#')) continue;
+    const [group, part, groupTitle, id, text] = line.split('\t');
+    if (!id) continue;
+    out.set(id, { group, part, groupTitle, id, text: text ?? '' });
+  }
+  return out;
+}
+
+// ---------- plans and ledgers ----------
+// A plan is <delivery>/epics/<E>/plans/<ID>.md, committed on the task branch.
+// Its `files` list feeds the conflict check; its steps name the AC they prove;
+// its `## Ledger` records what happened during the build, including rulings.
+
+interface Ruling { n: number; level: string; date: string; text: string; promoted: string | null; line: string }
+interface Plan { file: string; exists: boolean; task: string | null; files: string[]; steps: { n: number; acs: number[]; title: string }[]; ledger: string[]; rulings: Ruling[] }
+
+const planPath = (t: Task) => join(t.dir, 'plans', `${t.id}.md`);
+const RULING_RE = new RegExp('^- \\*\\*R(\\d+)\\*\\*\\s*·\\s*(\\w+)\\s*·\\s*(\\d{4}-\\d{2}-\\d{2})\\s*·\\s*(.+?)(?:\\s*→\\s*(' + DEC_SRC + '))?\\s*$');
+
+function parsePlan(text: string, file: string): Plan {
+  const { fm, body } = parseDoc(text);
+  const steps = [...body.matchAll(/^###\s+Step\s+(\d+)\s*·\s*([^·\n]*?)\s*·\s*(.+)$/gm)]
+    .map(m => ({ n: Number(m[1]), acs: [...m[2].matchAll(/AC(\d+)/g)].map(x => Number(x[1])), title: m[3].trim() }));
+  const ledgerText = section(body, 'Ledger') ?? '';
+  const ledger = ledgerText.split('\n').filter(l => l.startsWith('- '));
+  const rulings: Ruling[] = [];
+  for (const l of ledger) { const m = l.match(RULING_RE); if (m) rulings.push({ n: Number(m[1]), level: m[2], date: m[3], text: m[4], promoted: m[5] ?? null, line: l }); }
+  return { file, exists: true, task: fm.task ?? null, files: list(fm.files), steps, ledger, rulings };
+}
+const planCache = new Map<string, Plan>();
+function planOf(t: Task): Plan {
+  if (planCache.has(t.id)) return planCache.get(t.id)!;
+  const f = planPath(t);
+  let p: Plan = { file: f, exists: false, task: null, files: [], steps: [], ledger: [], rulings: [] };
+  if (existsSync(f)) { try { p = parsePlan(readFileSync(f, 'utf8'), f); } catch (e: any) { err(rel(f), e.message); } }
+  planCache.set(t.id, p);
+  return p;
+}
+const needsPlan = (t: Task) => CFG.plan_kinds.includes(t.kind);
+
+// ---------- git / GitHub ----------
+
+function run(cmd: string, args: string[], timeout = 10000): string | null {
+  try { return execFileSync(cmd, args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout, maxBuffer: 64 * 1024 * 1024 }); } catch { return null; }
+}
+const git = (args: string[]) => run('git', args);
+const gh = (args: string[]) => (process.env.BOSUN_NO_GH === '1' ? null : run('gh', args, 15000));
+const refExists = (r: string) => !!git(['rev-parse', '--verify', '--quiet', r])?.trim();
+function resolveRef(branch: string): string | null {
+  for (const r of [`${CFG.git.remote}/${branch}`, branch]) if (refExists(r)) return r;
+  return null;
+}
+function baseRef(): string { const r = `${CFG.git.remote}/${CFG.git.base}`; return refExists(r) ? r : CFG.git.base; }
+const currentBranch = () => git(['rev-parse', '--abbrev-ref', 'HEAD'])?.trim() ?? null;
+const taskOfBranch = (b: string | null | undefined) => b?.match(BRANCH_RE)?.[1];
+
+interface Work { branch: string; pr?: number; draft?: boolean; author?: string }
+const WORK_FROM_PULL_REQUESTS = 'open pull requests and local branches';
+function workInFlight(): { byTask: Map<string, Work>; merged: Map<string, number>; source: string } {
+  const byTask = new Map<string, Work>();
+  const merged = new Map<string, number>();
+  let source = 'local branches';
+  const out = git(['for-each-ref', '--format=%(refname:short)', `refs/heads/${BRANCH}`, `refs/remotes/${CFG.git.remote}/${BRANCH}`]);
+  for (const ref of (out ?? '').split('\n').filter(Boolean)) {
+    const b = ref.replace(new RegExp(`^${escRe(CFG.git.remote)}/`), '');
+    const id = taskOfBranch(b);
+    if (id && !byTask.has(id)) byTask.set(id, { branch: b });
+  }
+  // A branch whose pull request is merged is finished work, even while the branch is still on the remote.
+  const done = gh(['pr', 'list', '--state', 'merged', '--limit', '200', '--json', 'number,headRefName']);
+  if (done) {
+    try {
+      for (const pr of JSON.parse(done)) {
+        const id = taskOfBranch(pr.headRefName);
+        if (!id) continue;
+        if (!merged.has(id)) merged.set(id, pr.number);
+        if (byTask.get(id)?.branch === pr.headRefName) byTask.delete(id);
+      }
+    } catch { /* keep branches */ }
+  }
+  const prs = gh(['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,headRefName,isDraft,author']);
+  if (prs) {
+    try {
+      for (const pr of JSON.parse(prs)) {
+        const id = taskOfBranch(pr.headRefName);
+        if (id) byTask.set(id, { branch: pr.headRefName, pr: pr.number, draft: pr.isDraft, author: pr.author?.login });
+      }
+      source = WORK_FROM_PULL_REQUESTS;
+    } catch { /* keep branches */ }
+  }
+  return { byTask, merged, source };
+}
+
+// ---------- state ----------
+
+type Flag = 'blocked' | 'decision' | 'question' | 'stale';
+interface State { flags: Flag[]; blockers: string[]; decisionsOpen: string[]; questionsOpen: string[]; stale: string[]; phase: 'done' | 'dropped' | 'review' | 'progress' | 'ready' | 'waiting'; work?: Work }
+
+function computeStates(tasks: Map<string, Task>, decisions: Map<string, Decision>, questions: Map<string, Question>, work: Map<string, Work>): Map<string, State> {
+  const st = new Map<string, State>();
+  for (const t of tasks.values()) {
+    const blockers = t.blockedBy.filter(b => {
+      const bt = tasks.get(b.id);
+      if (!bt) return false; // reported by check
+      if (bt.status === 'done' || bt.status === 'dropped') return false;
+      if (b.contract && bt.contract === 'merged') return false;
+      return true;
+    }).map(b => (b.contract ? `${b.id}#contract` : b.id));
+    const decisionsOpen = t.waitsOn.filter(d => decisions.get(d)?.status !== 'decided');
+    const qs = new Set(t.questions);
+    for (const q of questions.values()) if (q.blocks.includes(t.id)) qs.add(q.id);
+    const questionsOpen = [...qs].filter(q => questions.get(q)?.status === 'open');
+    const stale = [...t.decisions, ...t.waitsOn].filter(id => {
+      const d = decisions.get(id);
+      if (!d) return false;
+      if (d.status === 'superseded' || d.status === 'rejected') return true;
+      return !!(t.decisionsSynced && d.date && d.date > t.decisionsSynced);
+    });
+    const flags: Flag[] = [];
+    if (blockers.length) flags.push('blocked');
+    if (decisionsOpen.length) flags.push('decision');
+    if (questionsOpen.length) flags.push('question');
+    if (stale.length) flags.push('stale');
+    const w = work.get(t.id);
+    let phase: State['phase'];
+    if (t.status === 'done') phase = 'done';
+    else if (t.status === 'dropped') phase = 'dropped';
+    else if (w?.pr && !w.draft) phase = 'review';
+    else if (w) phase = 'progress';
+    else phase = flags.length ? 'waiting' : 'ready';
+    st.set(t.id, { flags, blockers, decisionsOpen, questionsOpen, stale, phase, work: w });
+  }
+  return st;
+}
+
+// ---------- graph ----------
+
+function dependents(tasks: Map<string, Task>): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const t of tasks.values()) for (const b of t.blockedBy) {
+    if (!out.has(b.id)) out.set(b.id, []);
+    out.get(b.id)!.push(t.id);
+  }
+  return out;
+}
+
+function findCycles(tasks: Map<string, Task>): string[][] {
+  const color = new Map<string, number>();
+  const stack: string[] = [];
+  const cycles: string[][] = [];
+  const visit = (id: string) => {
+    color.set(id, 1); stack.push(id);
+    for (const b of tasks.get(id)?.blockedBy ?? []) {
+      if (!tasks.has(b.id)) continue;
+      const c = color.get(b.id) ?? 0;
+      if (c === 1) cycles.push([...stack.slice(stack.indexOf(b.id)), b.id]);
+      else if (c === 0) visit(b.id);
+    }
+    stack.pop(); color.set(id, 2);
+  };
+  for (const id of tasks.keys()) if (!color.get(id)) visit(id);
+  return cycles;
+}
+
+const open = (t: Task) => t.status !== 'done' && t.status !== 'dropped';
+
+// Longest chain of open tasks that depend on this one (counted in tasks, this one included).
+function chainLengths(tasks: Map<string, Task>, deps: Map<string, string[]>): Map<string, number> {
+  const memo = new Map<string, number>();
+  const visiting = new Set<string>();
+  const len = (id: string): number => {
+    if (memo.has(id)) return memo.get(id)!;
+    if (visiting.has(id)) return 0; // cycle: reported by check
+    visiting.add(id);
+    let best = 0;
+    for (const d of deps.get(id) ?? []) { const dt = tasks.get(d); if (dt && open(dt)) best = Math.max(best, len(d)); }
+    visiting.delete(id);
+    memo.set(id, best + 1);
+    return best + 1;
+  };
+  for (const id of tasks.keys()) len(id);
+  return memo;
+}
+
+// All open tasks downstream of this one.
+function downstream(id: string, tasks: Map<string, Task>, deps: Map<string, string[]>): Set<string> {
+  const seen = new Set<string>();
+  const walk = (x: string) => { for (const d of deps.get(x) ?? []) if (!seen.has(d) && tasks.get(d) && open(tasks.get(d)!)) { seen.add(d); walk(d); } };
+  walk(id);
+  return seen;
+}
+
+// Every task upstream of this one (through blocked_by, contract edges included).
+function upstream(id: string, tasks: Map<string, Task>): Set<string> {
+  const seen = new Set<string>();
+  const walk = (x: string) => { for (const b of tasks.get(x)?.blockedBy ?? []) if (!seen.has(b.id)) { seen.add(b.id); walk(b.id); } };
+  walk(id);
+  return seen;
+}
+
+// Wave = depth in the graph of open tasks: wave 0 has no open task blockers.
+function waves(tasks: Map<string, Task>): Map<string, number> {
+  const memo = new Map<string, number>();
+  const visiting = new Set<string>();
+  const w = (id: string): number => {
+    if (memo.has(id)) return memo.get(id)!;
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    let best = -1;
+    for (const b of tasks.get(id)!.blockedBy) { const bt = tasks.get(b.id); if (bt && open(bt)) best = Math.max(best, w(b.id)); }
+    visiting.delete(id);
+    memo.set(id, best + 1);
+    return best + 1;
+  };
+  for (const [id, t] of tasks) if (open(t)) w(id);
+  return memo;
+}
+
+// Breakdown waves for epics: wave 1 = every epic it depends on already has tasks.
+function epicWaves(ctx: Ctx): Map<string, number> {
+  const has = (e: string) => [...ctx.tasks.values()].some(t => t.epic === e);
+  const memo = new Map<string, number>();
+  const visiting = new Set<string>();
+  const w = (id: string): number => {
+    if (has(id)) return 0;
+    if (memo.has(id)) return memo.get(id)!;
+    if (visiting.has(id)) return 1;
+    visiting.add(id);
+    let best = 0;
+    for (const d of ctx.epics.get(id)?.dependsOn ?? []) if (ctx.epics.has(d)) best = Math.max(best, w(d));
+    visiting.delete(id);
+    memo.set(id, best + 1);
+    return best + 1;
+  };
+  for (const id of ctx.epics.keys()) w(id);
+  return new Map([...ctx.epics.keys()].map(id => [id, w(id)]));
+}
+
+// ---------- context ----------
+
+interface Ctx {
+  tasks: Map<string, Task>; epics: Map<string, Epic>; decisions: Map<string, Decision>; questions: Map<string, Question>;
+  criteria: Map<string, Criterion>; states: Map<string, State>; deps: Map<string, string[]>; chain: Map<string, number>; workSource: string;
+  merged: Map<string, number>; // task → its merged pull request
+}
+
+function load(withWork = true): Ctx {
+  const { tasks, epics } = loadTasks();
+  const decisions = loadDecisions();
+  const questions = loadQuestions();
+  const criteria = loadCriteria();
+  const { byTask, merged, source } = withWork ? workInFlight() : { byTask: new Map<string, Work>(), merged: new Map<string, number>(), source: 'not read' };
+  const states = computeStates(tasks, decisions, questions, byTask);
+  const deps = dependents(tasks);
+  const chain = chainLengths(tasks, deps);
+  return { tasks, epics, decisions, questions, criteria, states, deps, chain, workSource: source, merged };
+}
+
+// ---------- decisions a task must apply ----------
+// must    : listed on the task, or decided with a scope that names a module the task writes
+//           (and that module is not one of the broad ones in config scope.broad).
+// maybe   : decided, and the scope meets the task only through a broad module or a :read module.
+// general : decided with scope `all`: rules for every task, read once.
+
+type Tier = 'must' | 'maybe' | 'general';
+interface Rel { id: string; tier: Tier; why: string }
+const TIER_RANK: Record<Tier, number> = { must: 0, maybe: 1, general: 2 };
+
+function relevantDecisions(ctx: Ctx, id: string): Rel[] {
+  const t = ctx.tasks.get(id)!;
+  const broad = new Set(CFG.scope.broad);
+  const writes = t.touches.filter(m => !m.endsWith(':read'));
+  const reads = t.touches.filter(m => m.endsWith(':read')).map(m => m.replace(/:read$/, ''));
+  const specific = new Set(writes.filter(m => !broad.has(m)));
+  const loose = new Set([...writes.filter(m => broad.has(m)), ...reads]);
+  const out = new Map<string, Rel>();
+  const put = (d: string, tier: Tier, why: string) => { const cur = out.get(d); if (!cur || TIER_RANK[tier] < TIER_RANK[cur.tier]) out.set(d, { id: d, tier, why }); };
+  for (const d of t.decisions) put(d, 'must', 'listed in decisions');
+  for (const d of t.waitsOn) put(d, 'must', 'listed in waits_on');
+  for (const d of t.placeholders) put(d, 'must', 'placeholder');
+  for (const d of t.settles) put(d, 'must', 'this task settles it');
+  const appliedUp = new Map<string, string>();
+  for (const u of upstream(id, ctx.tasks)) for (const d of ctx.tasks.get(u)?.decisions ?? []) if (!appliedUp.has(d)) appliedUp.set(d, u);
+  for (const dec of ctx.decisions.values()) {
+    if (dec.status !== 'decided' || out.get(dec.id)?.tier === 'must') continue;
+    const up = appliedUp.has(dec.id) ? `applied upstream in ${appliedUp.get(dec.id)}; ` : '';
+    const hit = dec.scope.filter(s => specific.has(s));
+    if (hit.length) { put(dec.id, 'must', `${up}scope ${hit.join(', ')}`); continue; }
+    const soft = dec.scope.filter(s => loose.has(s));
+    if (soft.length) { put(dec.id, 'maybe', `${up}scope ${soft.join(', ')}`); continue; }
+    if (dec.scope.includes('all')) put(dec.id, 'general', `${up}scope all`);
+  }
+  return [...out.values()].sort((a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier] || a.id.localeCompare(b.id, 'en', { numeric: true }));
+}
+
+// Decision ids named in bold in the task's "Decisions applied" section.
+function appliedIds(t: Task): Set<string> {
+  const s = section(t.body, 'Decisions applied') ?? '';
+  return new Set([...s.matchAll(new RegExp('\\*\\*(' + DEC_SRC + ')(?:/C\\d+)?\\*\\*', 'g'))].map(m => m[1]));
+}
+
+// Must-tier decisions that are decided (or placeholders) but not answered in "Decisions applied".
+function coverageMissing(ctx: Ctx, t: Task): string[] {
+  const applied = appliedIds(t);
+  return relevantDecisions(ctx, t.id)
+    .filter(r => r.tier === 'must' && !applied.has(r.id))
+    .filter(r => ctx.decisions.get(r.id)?.status === 'decided' || t.placeholders.includes(r.id))
+    .map(r => r.id);
+}
+
+// AC that lack the evidence their verify method needs.
+function evidenceProblems(t: Task): { errors: string[]; warns: string[] } {
+  const errors: string[] = [], warns: string[] = [];
+  for (const a of t.ac) {
+    if (a.struck) continue;
+    const kinds = a.evidence.map(e => e.match(/^(\w+):/)?.[1] ?? '');
+    for (const v of a.verify) {
+      const want = EVIDENCE_FOR[v];
+      if (want && !kinds.some(k => want.includes(k))) errors.push(`AC${a.n}: verify ${v} needs evidence "→ ${want[0]}: …"`);
+    }
+    for (const e of a.evidence) {
+      const m = e.match(/^(\w+):\s*(\S+)/);
+      if (!m) { errors.push(`AC${a.n}: evidence "${e}" must be "kind: value"`); continue; }
+      if (!['test', 'ci', 'manual', 'review', 'doc'].includes(m[1])) errors.push(`AC${a.n}: evidence kind "${m[1]}" must be test, ci, manual, review or doc`);
+      if ((m[1] === 'test' || m[1] === 'doc') && !/^https?:/.test(m[2])) {
+        const path = m[2].replace(/[:#].*$/, '');
+        if (!existsSync(join(ROOT, path))) warns.push(`AC${a.n}: evidence file ${path} not found in this checkout`);
+      }
+    }
+  }
+  return { errors, warns };
+}
+
+function planProblems(t: Task): { errors: string[]; warns: string[] } {
+  const errors: string[] = [], warns: string[] = [];
+  const p = planOf(t);
+  if (!p.exists) { errors.push(`no plan: write ${rel(p.file)} (template ${DELIVERY_REL}/_templates/plan.md)`); return { errors, warns }; }
+  if (p.task !== t.id) errors.push(`plan task "${p.task}" is not ${t.id}`);
+  if (!p.files.length) warns.push('plan lists no files: the conflict check cannot see it');
+  if (!p.steps.length) errors.push('plan has no "### Step n · ACn · title" steps');
+  const covered = new Set(p.steps.flatMap(s => s.acs));
+  const missing = t.ac.filter(a => !a.struck && !covered.has(a.n)).map(a => `AC${a.n}`);
+  if (missing.length) errors.push(`no plan step proves ${missing.join(', ')}`);
+  return { errors, warns };
+}
+
+// Architectural rulings with no decision yet (or pointing at a decision that does not exist).
+const unpromoted = (t: Task, decisions?: Map<string, Decision>) => planOf(t).rulings.filter(r => r.level === 'architectural' && (!r.promoted || (decisions && !decisions.has(r.promoted))));
+
+// ---------- check ----------
+
+const moduleOk = (m: string) => !CFG.modules.length || CFG.modules.includes(m);
+
+function check(ctx: Ctx) {
+  const { tasks, epics, decisions, questions, criteria } = ctx;
+  const traceOk = (tr: string): boolean => {
+    if (tr === 'own') return true;
+    if (CRITERION_RE.test(tr)) return criteria.size === 0 || criteria.has(tr);
+    if (/^\d+\.\d+[-–]\d+\.\d+$/.test(tr)) return true;
+    if (EXTRA_TRACES.some(re => re.test(tr))) return true;
+    const m = tr.match(DEC_TRACE_RE);
+    if (m) { const d = decisions.get(m[1]); const c = m[m.length - 1]; return !!d && (!c || d.consequences.includes(c)); }
+    return false;
+  };
+
+  // Who produces what (dropped tasks produce nothing).
+  const producers = new Map<string, string[]>();
+  for (const t of tasks.values()) if (t.status !== 'dropped') for (const p of t.produces) {
+    if (!producers.has(p)) producers.set(p, []);
+    producers.get(p)!.push(t.id);
+  }
+
+  for (const t of tasks.values()) {
+    const w = rel(t.file);
+    if (!t.title) err(w, 'missing title');
+    if (t.status === 'todo' && ctx.merged.has(t.id) && !ctx.states.get(t.id)?.work) warn(w, `PR #${ctx.merged.get(t.id)} is merged but the task is not done: finish it with /bosun done (evidence, status: done)`);
+    if (!epics.has(t.epic)) err(w, `unknown epic ${t.epic}`);
+    else if (!t.id.startsWith(epics.get(t.epic)!.prefix + '-')) err(w, `id must use the epic prefix ${epics.get(t.epic)!.prefix}`);
+    if (!KINDS.includes(t.kind)) err(w, `kind must be one of ${KINDS.join(', ')}`);
+    if (!AREAS.includes(t.area)) err(w, `area must be one of ${AREAS.join(', ')}`);
+    if (!TASK_STATUS.includes(t.status)) err(w, `status must be one of ${TASK_STATUS.join(', ')} (other states are computed)`);
+    for (const b of t.blockedBy) {
+      const bt = tasks.get(b.id);
+      if (!bt) { isDecisionId(b.id) ? err(w, `${b.id} is a decision: put it in waits_on, not blocked_by`) : err(w, `blocked_by: unknown task ${b.id}`); continue; }
+      if (b.contract && bt.contract == null) err(w, `blocked_by ${b.id}#contract, but ${b.id} has no "contract:" field`);
+    }
+    for (const r of t.related) if (!tasks.has(r)) err(w, `related: unknown task ${r}`);
+    if (t.settles.length && !['decision', 'spike'].includes(t.kind)) warn(w, 'settles is for decision and spike tasks');
+    for (const k of ['waitsOn', 'placeholders', 'decisions', 'settles'] as const) for (const d of t[k]) if (!decisions.has(d)) err(w, `${k}: unknown decision ${d}`);
+    for (const q of t.questions) if (!questions.has(q)) err(w, `questions: unknown question ${q}`);
+    for (const d of t.waitsOn) if (decisions.get(d)?.status === 'decided') warn(w, `${d} is decided: move it from waits_on to decisions and apply it (/bosun decide ${d})`);
+    for (const d of t.placeholders) if (decisions.get(d)?.status === 'decided') warn(w, `${d} is decided: replace the placeholder values and move it to decisions`);
+    for (const d of [...t.decisions, ...t.waitsOn]) {
+      const dec = decisions.get(d);
+      if (dec && (dec.status === 'superseded' || dec.status === 'rejected')) warn(w, `relies on ${d}, which is ${dec.status}${dec.supersededBy ? ' by ' + dec.supersededBy : ''}: re-check the task (stale)`);
+      else if (dec && t.decisionsSynced && dec.date && dec.date > t.decisionsSynced) warn(w, `${d} changed on ${dec.date}, after decisions_synced ${t.decisionsSynced} (stale)`);
+    }
+    if (!t.touches.length) warn(w, 'touches is empty');
+    for (const m of t.touches) if (!moduleOk(m.replace(/:read$/, ''))) err(w, `touches: unknown module ${m} (config modules)`);
+    if (!t.refs.length && !t.criteria.length) warn(w, 'no refs and no criteria: link the requirement or the doc this task builds');
+    if (!/^##\s+Requirements/m.test(t.body)) err(w, 'missing "## Requirements"');
+
+    // produces / consumes
+    for (const a of [...t.produces, ...t.consumes]) {
+      const k = a.match(/^([a-z]+):\S+$/)?.[1];
+      if (!k) err(w, `artifact "${a}" must be kind:name`);
+      else if (!ARTIFACT_KINDS.includes(k)) warn(w, `artifact kind "${k}" is not one of ${ARTIFACT_KINDS.join(', ')}`);
+    }
+    if (t.status !== 'dropped') for (const a of t.produces) if ((producers.get(a) ?? []).length > 1 && producers.get(a)![0] === t.id) err(w, `${a} is produced by ${producers.get(a)!.join(' and ')}: one producer per artifact`);
+    if (t.status !== 'dropped') {
+      const up = upstream(t.id, tasks);
+      for (const a of t.consumes) {
+        const by = (producers.get(a) ?? []).filter(p => p !== t.id);
+        if (!by.length) { warn(w, `consumes ${a}, but no task produces it (an epic not broken down yet, or a missing task)`); continue; }
+        for (const p of by) if (!up.has(p) && tasks.get(p)!.status !== 'done') warn(w, `consumes ${a} from ${p}, which is not upstream: add ${p}${a.startsWith('contract:') ? '#contract' : ''} to blocked_by`);
+      }
+    }
+
+    // AC
+    const live = t.ac.filter(a => !a.struck);
+    if (!live.length) err(w, 'no acceptance criteria');
+    const nums = new Set<number>();
+    for (const a of t.ac) {
+      if (nums.has(a.n)) err(w, `AC${a.n} used twice`);
+      nums.add(a.n);
+      if (a.struck) continue;
+      for (const tr of a.trace) if (!traceOk(tr)) err(w, `AC${a.n}: unknown trace "${tr}" (a ${REQ} criterion, a decision with an optional /Cn, a form from config requirements.traces, or own)`);
+      for (const v of a.verify) if (!VERIFY.includes(v)) err(w, `AC${a.n}: verify "${v}" must be one of ${VERIFY.join(', ')}`);
+      if (!a.text.trim()) err(w, `AC${a.n}: empty`);
+      for (const re of VAGUE) if (re.test(a.text)) { warn(w, `AC${a.n}: vague wording "${a.text.match(re)![0]}": state the observable result`); break; }
+      if (t.status === 'done' && !a.done) err(w, `status is done but AC${a.n} is not checked`);
+    }
+    if (t.kind === 'code' && live.length && !live.some(a => NEGATIVE.test(a.text)))
+      warn(w, 'code task has no negative AC (what is refused, and what stays unchanged)');
+
+    // Gates for work that has started (owner set) or finished (done).
+    if (t.status === 'done' || (t.owner && t.status === 'todo')) {
+      const hard = t.status === 'done';
+      const report = (on: boolean, msg: string) => { if (on) (hard ? err : warn)(w, msg); };
+      if (CFG.gates.decision_coverage) { const miss = coverageMissing(ctx, t); report(miss.length > 0, `"Decisions applied" does not answer ${miss.join(', ')} (apply it, or say why it does not apply)`); }
+      if (CFG.gates.plan && needsPlan(t)) { const pp = planProblems(t); for (const m of pp.errors) report(true, m); for (const m of pp.warns) warn(w, m); }
+    }
+    if (t.status === 'done') {
+      if (CFG.gates.evidence) { const ev = evidenceProblems(t); for (const m of ev.errors) err(w, m); for (const m of ev.warns) warn(w, m); }
+      if (CFG.gates.rulings) for (const r of unpromoted(t, decisions)) err(w, `ruling R${r.n} is architectural and ${r.promoted ? `points at ${r.promoted}, which does not exist` : 'not promoted'}: record it with /bosun decide new, then "bosun ledger ${t.id} --promote R${r.n} --to <DECISION>"`);
+    }
+  }
+
+  // Plans whose task is unknown.
+  for (const e of epics.values()) for (const f of mdFiles(join(e.dir, 'plans'))) {
+    const id = basename(f, '.md');
+    if (!tasks.has(id)) err(rel(f), `plan for unknown task ${id}`);
+  }
+
+  for (const e of epics.values()) {
+    const w = rel(e.file);
+    for (const d of e.dependsOn) if (!epics.has(d)) err(w, `depends_on: unknown epic ${d}`);
+    for (const m of e.modules) if (!moduleOk(m)) err(w, `modules: unknown module ${m} (config modules)`);
+    const ts = [...tasks.values()].filter(t => t.epic === e.id && t.status !== 'dropped');
+    if (e.discussed) {
+      const disc = section(e.body, 'Discussion');
+      if (!disc || !/^- /m.test(disc)) err(w, 'discussed is set but "## Discussion" has no entries');
+    } else if (ts.length && CFG.gates.discuss && e.id !== CFG.ids.decision_epic) {
+      warn(w, `broken down without a discussion: run /bosun discuss ${e.id} to record its gray areas`);
+    }
+    if (CFG.gates.epic_verification) {
+      const allDone = ts.length > 0 && ts.every(t => t.status === 'done');
+      const report = join(e.dir, 'VERIFICATION.md');
+      if (e.verified && !existsSync(report)) err(w, 'verified is set but VERIFICATION.md is missing');
+      if (allDone && !e.verified) warn(w, `every task is done: run /bosun verify ${e.id}`);
+      if (e.verified && ts.some(t => t.status !== 'done')) warn(w, `verified on ${e.verified}, but it has open tasks again: verify it again when they are done`);
+    }
+  }
+  for (const q of questions.values()) for (const b of q.blocks) if (!tasks.has(b)) err(rel(q.file), `blocks: unknown task ${b}`);
+  for (const d of decisions.values()) if (d.parent && !decisions.has(d.parent)) err(rel(d.file), `parent: unknown decision ${d.parent}`);
+  for (const d of decisions.values()) for (const m of d.scope) if (m !== 'all' && !moduleOk(m)) err(rel(d.file), `scope: unknown module ${m} (config modules)`);
+  for (const c of findCycles(tasks)) err('graph', `cycle: ${c.join(' → ')}`);
+
+  // Ready tasks must pass the Definition of Ready on top of the checks above.
+  for (const [id, s] of ctx.states) if (s.phase === 'ready') {
+    const t = tasks.get(id)!;
+    if (t.ac.some(a => !a.struck && a.trace.length === 0)) err(rel(t.file), 'ready task has an AC with no trace');
+  }
+}
+
+// ---------- coverage ----------
+
+function coverage(ctx: Ctx): Map<string, string[]> {
+  const cov = new Map<string, string[]>();
+  for (const c of ctx.criteria.keys()) cov.set(c, []);
+  const add = (c: string, ref: string) => { if (cov.has(c) && !cov.get(c)!.includes(ref)) cov.get(c)!.push(ref); };
+  for (const t of ctx.tasks.values()) {
+    if (t.status === 'dropped') continue;
+    for (const a of t.ac) {
+      if (a.struck) continue;
+      for (const tr of a.trace) {
+        const r = tr.match(/^(\d+)\.(\d+)[-–]\1?\.?(\d+)$/) || tr.match(/^(\d+)\.(\d+)[-–](\d+)\.(\d+)$/);
+        if (/^\d+\.\d+$/.test(tr)) add(tr, `${t.id}/AC${a.n}`);
+        else if (r) { const card = r[1]; const from = Number(r[2]); const to = Number(r[r.length - 1]); for (let i = from; i <= to; i++) add(`${card}.${i}`, `${t.id}/AC${a.n}`); }
+      }
+    }
+  }
+  return cov;
+}
+
+// ---------- output helpers ----------
+
+const PHASE_LABEL: Record<State['phase'], string> = { done: '✅ done', dropped: '🗑 dropped', review: '👀 in review', progress: '🔨 in progress', ready: '🟢 ready', waiting: '⏳ waiting' };
+
+function flagText(s: State): string {
+  const parts: string[] = [];
+  if (s.blockers.length) parts.push(`⛔ ${s.blockers.join(', ')}`);
+  if (s.decisionsOpen.length) parts.push(`⚖️ ${s.decisionsOpen.join(', ')}`);
+  if (s.questionsOpen.length) parts.push(`❓ ${s.questionsOpen.join(', ')}`);
+  if (s.stale.length) parts.push(`♻️ ${s.stale.join(', ')}`);
+  return parts.join(' · ');
+}
+const link = (from: string, file: string, text: string) => `[${text}](${relative(from, file).split('\\').join('/')})`;
+const esc = (s: string) => String(s ?? '').replace(/\|/g, '\\|');
+const GENERATED = (cmd: string) => `<!-- Generated by \`${RUN} ${cmd}\` on ${nowStamp()} UTC. Local only (in .gitignore): do not edit. -->\n\n`;
+const who = (s: State) => (s.work?.author ? ' @' + s.work.author : '');
+
+function writeWork(id: string, name: string, text: string): string {
+  const dir = join(WORK_DIR, id);
+  mkdirSync(dir, { recursive: true });
+  const f = join(dir, name);
+  writeFileSync(f, text);
+  return f;
+}
+
+// ---------- next ----------
+
+interface Ranked { id: string; chain: number; unlocks: number; downstream: number; overlap: string[]; reasons: string[] }
+
+function rank(ctx: Ctx, area?: string): { ready: Ranked[]; inFlight: string[] } {
+  const inFlight = [...ctx.states].filter(([, s]) => s.phase === 'progress' || s.phase === 'review').map(([id]) => id);
+  const busyModules = new Map<string, string>();
+  for (const id of inFlight) for (const m of ctx.tasks.get(id)!.touches) busyModules.set(m.replace(/:read$/, ''), id);
+  const ready: Ranked[] = [];
+  for (const [id, s] of ctx.states) {
+    if (s.phase !== 'ready') continue;
+    const t = ctx.tasks.get(id)!;
+    if (area && t.area !== area) continue;
+    const ds = downstream(id, ctx.tasks, ctx.deps);
+    // Tasks that become free of task blockers once this one is done.
+    const unlocks = (ctx.deps.get(id) ?? []).filter(d => {
+      const ds2 = ctx.states.get(d);
+      return ds2 && ds2.phase === 'waiting' && ds2.blockers.every(b => b.replace(/#contract$/, '') === id);
+    }).length;
+    const overlap = t.touches.filter(m => !m.endsWith(':read') && busyModules.has(m)).map(m => `${m} (${busyModules.get(m)})`);
+    const reasons: string[] = [];
+    reasons.push(`chain of ${ctx.chain.get(id)} task(s) behind it`);
+    if (unlocks) reasons.push(`frees ${unlocks} task(s) right away`);
+    if (ds.size) reasons.push(`${ds.size} task(s) downstream`);
+    const contractDeps = t.contract === 'pending' ? (ctx.deps.get(id) ?? []).filter(d => ctx.tasks.get(d)!.blockedBy.some(b => b.id === id && b.contract)) : [];
+    if (contractDeps.length) reasons.push(`merge the contract first: frees ${contractDeps.join(', ')}`);
+    if (overlap.length) reasons.push(`⚠ touches ${overlap.join(', ')} — someone is working there`);
+    ready.push({ id, chain: ctx.chain.get(id)!, unlocks, downstream: ds.size, overlap, reasons });
+  }
+  ready.sort((a, b) => (a.overlap.length ? 1 : 0) - (b.overlap.length ? 1 : 0) || b.chain - a.chain || b.unlocks - a.unlocks || b.downstream - a.downstream || a.id.localeCompare(b.id));
+  return { ready, inFlight };
+}
+
+// Open decisions and questions, by how much waiting work they hold.
+function holders(ctx: Ctx, area?: string): [string, Set<string>][] {
+  const h = new Map<string, Set<string>>();
+  for (const [id, s] of ctx.states) {
+    if (s.phase !== 'waiting' || (area && ctx.tasks.get(id)!.area !== area)) continue;
+    for (const x of [...s.decisionsOpen, ...s.questionsOpen]) {
+      if (!h.has(x)) h.set(x, new Set());
+      h.get(x)!.add(id);
+      for (const d of downstream(id, ctx.tasks, ctx.deps)) h.get(x)!.add(d);
+    }
+  }
+  return [...h].sort((a, b) => b[1].size - a[1].size);
+}
+function holderLine(ctx: Ctx, id: string, size: number): string {
+  const d = ctx.decisions.get(id); const q = ctx.questions.get(id);
+  const by = [...ctx.tasks.values()].filter(t => t.settles.includes(id)).map(t => `${t.id} (${PHASE_LABEL[ctx.states.get(t.id)!.phase]})`);
+  return `${id}  ${d?.title ?? q?.title ?? ''}  [${d ? d.kind + ', ' + d.status : 'question, ask ' + q?.ask}] — holds ${size} task(s)${by.length ? ' · settled by ' + by.join(', ') : answeredBy(d?.kind) ? ` · ${answeredBy(d?.kind)} to answer` : ''}`;
+}
+
+function cmdNext(ctx: Ctx, area?: string, limit = 5) {
+  const { ready, inFlight } = rank(ctx, area);
+  const out: string[] = [];
+  out.push(`In flight (${ctx.workSource}): ${inFlight.length ? inFlight.map(id => `${id}${who(ctx.states.get(id)!)}`).join(', ') : 'nothing'}`);
+  out.push('');
+  if (ready.length) {
+    out.push(`Ready${area ? ` (${area})` : ''}: ${ready.length} task(s). Best ${Math.min(limit, ready.length)}:`);
+    for (const r of ready.slice(0, limit)) {
+      const t = ctx.tasks.get(r.id)!;
+      out.push(`  ${r.id}  ${t.title}  [${t.kind}/${t.area}]`);
+      out.push(`         ${r.reasons.join(' · ')}`);
+      if (t.placeholders.length) out.push(`         🧩 builds with placeholders for ${t.placeholders.join(', ')}`);
+    }
+  } else {
+    out.push(`Nothing is ready${area ? ` in ${area}` : ''}.`);
+  }
+  const near = [...ctx.states].filter(([id, s]) => s.phase === 'waiting' && (!area || ctx.tasks.get(id)!.area === area) && s.blockers.length + s.decisionsOpen.length + s.questionsOpen.length + s.stale.length === 1)
+    .sort((a, b) => (ctx.chain.get(b[0])! - ctx.chain.get(a[0])!)).slice(0, limit);
+  if (near.length) {
+    out.push('', 'One step from ready:');
+    for (const [id, s] of near) out.push(`  ${id}  ${ctx.tasks.get(id)!.title}  — waits on ${flagText(s)}`);
+  }
+  const top = holders(ctx, area).slice(0, limit);
+  if (top.length) {
+    out.push('', 'Decisions and questions holding the most work:');
+    for (const [id, set] of top) out.push('  ' + holderLine(ctx, id, set.size));
+  }
+  console.log(out.join('\n'));
+}
+
+// ---------- show: everything a task needs before work starts ----------
+
+function cmdShow(ctx: Ctx, id: string) {
+  const t = mustTask(ctx, id);
+  const s = ctx.states.get(id)!;
+  const L: string[] = [];
+  L.push(`${t.id} · ${t.title}`);
+  L.push(`file: ${rel(t.file)}`);
+  L.push(`state: ${PHASE_LABEL[s.phase]}${s.flags.length ? '  ' + flagText(s) : ''}${s.work ? `  (${s.work.pr ? 'PR #' + s.work.pr : s.work.branch}${who(s)})` : ''}`);
+  L.push(`chain behind it: ${ctx.chain.get(id)} · downstream: ${downstream(id, ctx.tasks, ctx.deps).size} · dependents: ${(ctx.deps.get(id) ?? []).join(', ') || '—'}`);
+  const rels = relevantDecisions(ctx, id);
+  const applied = appliedIds(t);
+  const missing = new Set(coverageMissing(ctx, t));
+  const line = (r: Rel) => { const d = ctx.decisions.get(r.id); return `  ${applied.has(r.id) ? '✓' : missing.has(r.id) ? '·' : r.tier === 'must' ? '○' : ' '} ${r.id}  ${d?.title ?? '?'}  [${d?.status ?? 'unknown'}]  — ${r.why}`; };
+  L.push('', `Must apply (✓ answered in "Decisions applied" · to answer by the end of take ○ not decided yet)${missing.size ? `: ${missing.size} to answer` : ''}:`);
+  const must = rels.filter(r => r.tier === 'must');
+  L.push(...(must.length ? must.map(line) : ['  —']));
+  const maybe = rels.filter(r => r.tier === 'maybe');
+  if (maybe.length) { L.push('', `Also in scope through ${[...new Set(maybe.flatMap(r => r.why.match(/scope (.*)$/)?.[1].split(', ') ?? []))].join(', ')} (read if the task touches it):`); L.push(...maybe.map(line)); }
+  const gen = rels.filter(r => r.tier === 'general');
+  if (gen.length) L.push('', `General rules (scope all): ${gen.map(r => r.id).join(', ')}`);
+  const qs = [...ctx.questions.values()].filter(q => q.blocks.includes(id) || t.questions.includes(q.id));
+  if (qs.length) { L.push('', 'Questions:'); for (const q of qs) L.push(`  ${q.id}  ${q.title}  [${q.status}]  ${rel(q.file)}`); }
+  if (t.produces.length || t.consumes.length) {
+    L.push('');
+    if (t.produces.length) L.push(`Produces: ${t.produces.join(', ')}`);
+    for (const a of t.consumes) {
+      const by = [...ctx.tasks.values()].filter(x => x.id !== t.id && x.status !== 'dropped' && x.produces.includes(a));
+      L.push(`Consumes ${a}: ${by.length ? by.map(x => `${x.id} (${PHASE_LABEL[ctx.states.get(x.id)!.phase]})`).join(', ') : 'no producer yet'}`);
+    }
+  }
+  if (needsPlan(t) || planOf(t).exists) {
+    const p = planOf(t);
+    L.push('', `Plan: ${rel(p.file)} ${p.exists ? `(${p.steps.length} steps, ${p.files.length} files, ${p.rulings.length} rulings)` : '(not written yet)'}`);
+  }
+  L.push('');
+  if (t.settles.length) L.push(`Settles: ${t.settles.join(', ')}`);
+  L.push(`Criteria (${REQ}): ${t.criteria.join(', ') || '—'}`);
+  for (const p of t.criteria) { const c = ctx.criteria.get(p); if (c) L.push(`  ${p}  ${c.text}`); }
+  L.push(`Refs: ${t.refs.join(' · ') || '—'}`);
+  console.log(L.join('\n'));
+}
+
+// ---------- affected: what a decision touches ----------
+
+function cmdAffected(ctx: Ctx, id: string) {
+  const d = ctx.decisions.get(id);
+  if (!d) { console.error(`unknown decision ${id}`); process.exit(1); }
+  const rows: string[] = [];
+  const children = [...ctx.decisions.values()].filter(x => x.parent === id).map(x => x.id);
+  rows.push(`${d.id} · ${d.title} [${d.status}]${children.length ? '  sub-decisions: ' + children.join(', ') : ''}`);
+  const by = (pred: (t: Task) => boolean) => [...ctx.tasks.values()].filter(pred);
+  const show = (label: string, ts: Task[]) => { rows.push(`${label}: ${ts.length ? '' : '—'}`); for (const t of ts) rows.push(`  ${t.id}  ${t.title}  [${PHASE_LABEL[ctx.states.get(t.id)!.phase]}]`); };
+  show('settled by (decision and spike tasks)', by(t => t.settles.includes(id)));
+  show('waits_on (unblocks when decided)', by(t => t.waitsOn.includes(id)));
+  show('placeholders (values to fill)', by(t => t.placeholders.includes(id)));
+  show('decisions (re-check if changed; done tasks get a follow-up task)', by(t => t.decisions.includes(id)));
+  const linked = (t: Task) => t.waitsOn.includes(id) || t.placeholders.includes(id) || t.decisions.includes(id) || t.settles.includes(id);
+  // Same tiers as `show`, read from the decision's side (the decision need not be decided yet).
+  const broad = new Set(CFG.scope.broad);
+  const tierOf = (t: Task): Tier | null => {
+    const writes = t.touches.filter(m => !m.endsWith(':read'));
+    if (d.scope.some(s => writes.includes(s) && !broad.has(s))) return 'must';
+    if (d.scope.some(s => t.touches.map(m => m.replace(/:read$/, '')).includes(s))) return 'maybe';
+    if (d.scope.includes('all')) return 'general';
+    return null;
+  };
+  show(`same modules (${d.scope.join(', ') || 'no scope'}), not linked yet — review each`, by(t => !linked(t) && tierOf(t) === 'must'));
+  const soft = by(t => !linked(t) && tierOf(t) === 'maybe');
+  if (soft.length) rows.push(`through broad or read-only modules: ${soft.map(t => t.id).join(', ')}`);
+  if (d.scope.includes('all')) rows.push('scope all: a general rule for every task');
+  console.log(rows.join('\n'));
+}
+
+// ---------- epic: overview and detail ----------
+
+function epicCounts(ctx: Ctx, e: Epic) {
+  const ts = [...ctx.tasks.values()].filter(t => t.epic === e.id && t.status !== 'dropped');
+  const c = (p: State['phase']) => ts.filter(t => ctx.states.get(t.id)!.phase === p).length;
+  return { ts, total: ts.length, done: c('done'), ready: c('ready'), flight: c('progress') + c('review'), waiting: c('waiting') };
+}
+
+function cmdEpic(ctx: Ctx, id?: string) {
+  const L: string[] = [];
+  if (!id) {
+    const wv = epicWaves(ctx);
+    L.push('Epic   Tasks (done/all)  Ready  In flight  Waiting  Discussed   Verified    Title');
+    for (const e of ctx.epics.values()) {
+      const c = epicCounts(ctx, e);
+      L.push(`${e.id.padEnd(6)} ${(c.total ? `${c.done}/${c.total}` : `— wave ${wv.get(e.id)}`).padEnd(17)} ${String(c.ready).padEnd(6)} ${String(c.flight).padEnd(10)} ${String(c.waiting).padEnd(8)} ${(e.discussed ?? '—').padEnd(11)} ${(e.verified ?? '—').padEnd(11)} ${e.title}`);
+    }
+    const pending = [...wv].filter(([, w]) => w > 0);
+    if (pending.length) {
+      L.push('', 'Breakdown waves (an epic is planned after the epics it depends on, so its tasks can link to theirs):');
+      const max = Math.max(...pending.map(([, w]) => w));
+      for (let w = 1; w <= max; w++) {
+        const ids = pending.filter(([, x]) => x === w).map(([e]) => e);
+        L.push(`  wave ${w}: ${ids.map(e => `${e}${ctx.epics.get(e)!.discussed ? '' : ' (discuss first)'}`).join(', ')}`);
+      }
+    }
+    console.log(L.join('\n'));
+    return;
+  }
+  const e = ctx.epics.get(id);
+  if (!e) { console.error(`unknown epic ${id}`); process.exit(1); }
+  const c = epicCounts(ctx, e);
+  L.push(`${e.id} · ${e.title}  (${rel(e.file)})`);
+  L.push(`prefix ${e.prefix} · modules ${e.modules.join(', ') || '—'} · depends on ${e.dependsOn.join(', ') || '—'} · ${REQ} groups ${e.groups.join(', ') || '—'}`);
+  L.push(`discussed: ${e.discussed ?? 'no'} · verified: ${e.verified ?? 'no'} · tasks ${c.done}/${c.total} done, ${c.ready} ready, ${c.flight} in flight, ${c.waiting} waiting`);
+  if (c.ts.length) {
+    L.push('', 'Tasks:');
+    for (const t of c.ts) { const s = ctx.states.get(t.id)!; L.push(`  ${t.id}  ${PHASE_LABEL[s.phase].padEnd(14)} ${t.title}${s.flags.length ? '  ' + flagText(s) : ''}`); }
+  }
+  const exit = section(e.body, 'Exit criteria');
+  if (exit) { L.push('', 'Exit criteria:'); L.push(...exit.split('\n').filter(l => l.trim()).map(l => '  ' + l)); }
+  const cov = coverage(ctx);
+  const crit = [...ctx.criteria.values()].filter(cr => e.groups.includes(cr.group));
+  if (crit.length) {
+    const gaps = crit.filter(cr => !cov.get(cr.id)!.length);
+    L.push('', `${REQ} criteria of its groups: ${crit.length - gaps.length}/${crit.length} traced by an AC.`);
+    if (gaps.length) L.push(`  not traced: ${gaps.map(g => g.id).join(', ')}`);
+  }
+  const broad = new Set(CFG.scope.broad);
+  const openDec = [...ctx.decisions.values()].filter(d => ['open', 'proposed'].includes(d.status) && d.scope.some(s => e.modules.includes(s) && !broad.has(s)));
+  openDec.sort((x, y) => x.id.localeCompare(y.id, 'en', { numeric: true }));
+  if (openDec.length) { L.push('', 'Open or proposed decisions in its modules:'); for (const d of openDec) L.push(`  ${d.id}  ${d.title}  [${d.status}]`); }
+  const report = join(e.dir, 'VERIFICATION.md');
+  L.push('', existsSync(report) ? `Verification report: ${rel(report)}` : c.total && c.done === c.total ? `Every task is done: run /bosun verify ${e.id}.` : 'Not ready for verification: tasks are still open.');
+  console.log(L.join('\n'));
+}
+
+// ---------- gates: breakdown, take, plan, done ----------
+
+type GateLine = { level: 'ok' | 'fail' | 'warn'; msg: string };
+
+function gate(ctx: Ctx, stage: string, id: string): GateLine[] {
+  const out: GateLine[] = [];
+  const ok = (m: string) => out.push({ level: 'ok', msg: m });
+  const fail = (m: string) => out.push({ level: 'fail', msg: m });
+  const note = (m: string) => out.push({ level: 'warn', msg: m });
+  const off = (g: string) => note(`${g} gate is off in .bosun/config.json`);
+
+  if (stage === 'breakdown') {
+    const e = ctx.epics.get(id);
+    if (!e) { fail(`unknown epic ${id}`); return out; }
+    if (!CFG.gates.discuss) off('discuss');
+    else if (!e.discussed) fail(`not discussed: run /bosun discuss ${id} first (gray areas answered, then "discussed: <date>" in EPIC.md)`);
+    else ok(`discussed on ${e.discussed}`);
+    const notBroken = e.dependsOn.filter(d => ![...ctx.tasks.values()].some(t => t.epic === d));
+    if (notBroken.length) note(`depends on ${notBroken.join(', ')}: no tasks there yet, so consumes and blocked_by cannot point at them (plan this epic in a later wave, or link later)`);
+    else ok('every epic it depends on has tasks');
+    const existing = [...ctx.tasks.values()].filter(t => t.epic === id).length;
+    if (existing) note(`${existing} task(s) already exist: breakdown adds to them, never renumbers`);
+    return out;
+  }
+
+  const t = ctx.tasks.get(id);
+  if (!t) { fail(`unknown task ${id}`); return out; }
+  const s = ctx.states.get(id)!;
+  check(ctx);
+  const mine = problems.filter(p => p.where === rel(t.file));
+  for (const p of mine) (p.level === 'error' ? fail : note)(p.msg);
+
+  if (stage === 'take') {
+    if (s.phase === 'ready') ok('ready');
+    else if (s.phase === 'progress' || s.phase === 'review') {
+      if (taskOfBranch(currentBranch()) === id) { ok(`claimed on this branch (${s.work?.branch})`); if (s.flags.length) fail(`not ready: ${flagText(s)}`); }
+      else fail(`already in flight: ${s.work?.pr ? 'PR #' + s.work.pr : s.work?.branch}${who(s)}`);
+    } else fail(`${PHASE_LABEL[s.phase]}: ${flagText(s) || 'not open'}`);
+    if (!t.touches.length) fail('touches is empty');
+    if (!t.refs.length && !t.criteria.length) fail('no refs and no criteria');
+    if (t.ac.some(a => !a.struck && (!a.trace.length || !a.verify.length))) fail('an AC has no trace or no verify method');
+    const { inFlight } = rank(ctx);
+    const busy = inFlight.filter(o => o !== id && ctx.tasks.get(o)!.touches.some(m => !m.endsWith(':read') && t.touches.includes(m)));
+    if (busy.length) note(`shares modules with ${busy.map(b => `${b}${who(ctx.states.get(b)!)}`).join(', ')}: after the plan, run "bosun conflicts ${id}"`);
+    const miss = coverageMissing(ctx, t);
+    if (miss.length) note(`"Decisions applied" does not answer ${miss.join(', ')} yet: do it in take step 3`);
+    else ok('every must-apply decision is answered');
+    return out;
+  }
+
+  if (stage === 'plan') {
+    if (CFG.gates.decision_coverage) {
+      const miss = coverageMissing(ctx, t);
+      miss.length ? fail(`"Decisions applied" does not answer ${miss.join(', ')}`) : ok('every must-apply decision is answered');
+    } else off('decision coverage');
+    if (!needsPlan(t)) { note(`kind ${t.kind} needs no plan`); return out; }
+    if (!CFG.gates.plan) { off('plan'); return out; }
+    const pp = planProblems(t);
+    for (const m of pp.errors) fail(m);
+    for (const m of pp.warns) note(m);
+    if (!pp.errors.length) ok(`plan covers every AC (${planOf(t).steps.length} steps, ${planOf(t).files.length} files)`);
+    const c = conflictsFor(ctx, id);
+    if (c.length) for (const x of c) note(`files shared with ${x.other}${who(ctx.states.get(x.other)!)}: ${x.files.join(', ')}`);
+    else ok('no file overlap with work in flight');
+    return out;
+  }
+
+  if (stage === 'done') {
+    if (s.stale.length) fail(`stale: ${s.stale.join(', ')} changed; re-check the task`);
+    if (CFG.gates.evidence) {
+      const ev = evidenceProblems(t);
+      for (const m of ev.errors) fail(m);
+      for (const m of ev.warns) note(m);
+      if (!ev.errors.length) ok('every AC has evidence for its verify method');
+    } else off('evidence');
+    if (CFG.gates.decision_coverage) { const miss = coverageMissing(ctx, t); miss.length ? fail(`"Decisions applied" does not answer ${miss.join(', ')}`) : ok('decision coverage'); }
+    if (CFG.gates.plan && needsPlan(t)) { const pp = planProblems(t); for (const m of pp.errors) fail(m); if (!pp.errors.length) ok('plan covers every AC'); }
+    if (CFG.gates.rulings) {
+      const u = unpromoted(t, ctx.decisions);
+      u.length ? fail(`architectural rulings not promoted to a decision: ${u.map(r => 'R' + r.n).join(', ')}`) : ok('no unpromoted architectural rulings');
+    }
+    if (t.contract === 'pending') note('contract is pending: set "contract: merged" once the contract is on the base branch');
+    return out;
+  }
+  fail(`unknown gate "${stage}": use breakdown, take, plan or done`);
+  return out;
+}
+
+function cmdGate(ctx: Ctx, stage: string, id: string): number {
+  const lines = gate(ctx, stage, id);
+  const seen = new Set<string>();
+  for (const l of lines) {
+    const k = l.level + l.msg; if (seen.has(k)) continue; seen.add(k);
+    console.log(`${l.level === 'ok' ? '✓' : l.level === 'fail' ? '✖' : '⚠'} ${l.msg}`);
+  }
+  const failed = lines.some(l => l.level === 'fail');
+  console.log(`\ngate ${stage} ${id}: ${failed ? 'FAIL' : 'PASS'}`);
+  return failed ? 1 : 0;
+}
+
+// ---------- conflicts: files that two pieces of work change ----------
+
+function filesOf(ctx: Ctx, id: string, local: boolean): { files: Set<string>; from: string[] } {
+  const t = ctx.tasks.get(id)!;
+  const w = ctx.states.get(id)?.work;
+  const files = new Set<string>(); const from: string[] = [];
+  const addAll = (xs: string[], src: string) => { if (xs.length) { xs.forEach(x => files.add(x)); from.push(src); } };
+  if (local && planOf(t).exists) addAll(planOf(t).files, 'plan');
+  if (w?.branch) {
+    const ref = resolveRef(w.branch);
+    if (ref) {
+      const txt = git(['show', `${ref}:${rel(planPath(t))}`]);
+      if (txt) { try { addAll(parsePlan(txt, planPath(t)).files, `plan on ${ref}`); } catch { /* bad plan on branch */ } }
+      const diff = git(['diff', '--name-only', `${baseRef()}...${ref}`]);
+      if (diff) addAll(diff.split('\n').filter(Boolean), `diff of ${ref}`);
+    }
+  }
+  if (w?.pr) {
+    const out = gh(['pr', 'view', String(w.pr), '--json', 'files']);
+    if (out) { try { addAll(JSON.parse(out).files.map((f: any) => f.path), `PR #${w.pr}`); } catch { /* ignore */ } }
+  }
+  // The task's own delivery files are never a conflict.
+  for (const f of [...files]) if (f.startsWith(DELIVERY_REL + '/')) files.delete(f);
+  return { files, from };
+}
+const overlaps = (a: Set<string>, b: Set<string>): string[] => {
+  const out = new Set<string>();
+  for (const x of a) for (const y of b) {
+    if (x === y || (x.endsWith('/') && y.startsWith(x)) || (y.endsWith('/') && x.startsWith(y))) out.add(x.length >= y.length ? x : y);
+  }
+  return [...out].sort();
+};
+function conflictsFor(ctx: Ctx, id: string): { other: string; files: string[] }[] {
+  const mine = filesOf(ctx, id, true).files;
+  if (!mine.size) return [];
+  const { inFlight } = rank(ctx);
+  return inFlight.filter(o => o !== id).map(o => ({ other: o, files: overlaps(mine, filesOf(ctx, o, false).files) })).filter(x => x.files.length);
+}
+
+function cmdConflicts(ctx: Ctx, id?: string) {
+  const target = id ?? taskOfBranch(currentBranch());
+  const { inFlight } = rank(ctx);
+  const L: string[] = [];
+  if (target) {
+    mustTask(ctx, target);
+    const mine = filesOf(ctx, target, true);
+    L.push(`${target}: ${mine.files.size} file(s) from ${mine.from.join(', ') || 'nothing (write the plan, with its files list)'}`);
+    let any = false;
+    for (const o of inFlight.filter(x => x !== target)) {
+      const theirs = filesOf(ctx, o, false);
+      const hit = overlaps(mine.files, theirs.files);
+      const mods = ctx.tasks.get(o)!.touches.filter(m => !m.endsWith(':read') && ctx.tasks.get(target)!.touches.includes(m));
+      if (hit.length || mods.length) {
+        any = true;
+        L.push(`  ⚠ ${o}${who(ctx.states.get(o)!)} (${theirs.from.join(', ') || 'no files known'})`);
+        if (hit.length) L.push(`      same files: ${hit.join(', ')}`);
+        if (mods.length) L.push(`      same modules: ${mods.join(', ')}`);
+      }
+    }
+    if (!any) L.push(`  no overlap with ${inFlight.length} task(s) in flight`);
+  } else {
+    L.push(`In flight: ${inFlight.join(', ') || 'nothing'}`);
+    const fs = new Map(inFlight.map(i => [i, filesOf(ctx, i, false).files]));
+    let any = false;
+    for (let i = 0; i < inFlight.length; i++) for (let j = i + 1; j < inFlight.length; j++) {
+      const hit = overlaps(fs.get(inFlight[i])!, fs.get(inFlight[j])!);
+      if (hit.length) { any = true; L.push(`  ⚠ ${inFlight[i]} × ${inFlight[j]}: ${hit.join(', ')}`); }
+    }
+    if (!any) L.push('  no two tasks change the same files');
+  }
+  console.log(L.join('\n'));
+}
+
+// ---------- architecture refs: pull the cited section ----------
+
+function refSection(ref: string, maxLines = 120): { file: string; heading: string; text: string } | null {
+  const m = ref.match(REF_RE);
+  if (!m) return null;
+  const [, prefix, number] = m; const title = m[m.length - 1];
+  const f = existsSync(ARCH_DIR) ? readdirSync(ARCH_DIR).find(n => n.startsWith(prefix + '-') || n === prefix + '.md') : undefined;
+  if (!f) return null;
+  const file = join(ARCH_DIR, f);
+  const lines = readFileSync(file, 'utf8').split('\n');
+  let i = -1;
+  if (title) i = lines.findIndex(l => /^#{2,4}\s/.test(l) && l.toLowerCase().includes(title.toLowerCase()));
+  if (i < 0 && number) i = lines.findIndex(l => new RegExp(`^#{2,4}\\s+${escRe(number)}[.\\s]`).test(l));
+  if (i < 0) return null;
+  const level = lines[i].match(/^#+/)![0].length;
+  let j = i + 1;
+  while (j < lines.length && !(lines[j].match(/^#+(?=\s)/) && lines[j].match(/^#+/)![0].length <= level)) j++;
+  let body = lines.slice(i + 1, j);
+  const cut = body.length > maxLines;
+  if (cut) body = body.slice(0, maxLines);
+  return { file, heading: lines[i].replace(/^#+\s*/, ''), text: body.join('\n').trim() + (cut ? `\n\n… cut at ${maxLines} lines: read the rest in ${rel(file)}` : '') };
+}
+
+function decisionText(d: Decision): string {
+  const { body } = parseDoc(readFileSync(d.file, 'utf8'));
+  const dec = section(body, 'Decision') ?? '';
+  const cons = (section(body, 'Consequences') ?? '').split('\n').filter(l => /^- \*\*C\d+\*\*/.test(l)).join('\n');
+  return [dec, cons].filter(Boolean).join('\n\n');
+}
+
+// ---------- brief: what an agent needs, in one file ----------
+
+// The project's wording rules (config language), for the implementer and the reviewer.
+function languageRules(): string[] {
+  const { title, forbidden, preferred } = CFG.language;
+  if (!forbidden.length && !preferred.length) return [];
+  const o = [`## ${title}`, ''];
+  if (preferred.length) o.push(`Use in copy, code and names: ${preferred.join(', ')}.`);
+  if (forbidden.length) o.push(`Copy, code and names never say: ${forbidden.join(', ')}.`);
+  o.push('');
+  return o;
+}
+
+function briefTask(ctx: Ctx, t: Task): string {
+  const s = ctx.states.get(t.id)!;
+  const o: string[] = [];
+  o.push(`# Brief · ${t.id} · ${t.title}`, '');
+  o.push(`Generated by \`bosun brief ${t.id}\` on ${nowStamp()} UTC. Regenerate it instead of editing it. Everything below links to the files that own it: when this brief and a file disagree, the file wins.`, '');
+  o.push(`- State: ${PHASE_LABEL[s.phase]}${s.flags.length ? ' ' + flagText(s) : ''}`);
+  o.push(`- Task file: \`${rel(t.file)}\``);
+  if (needsPlan(t) || planOf(t).exists) o.push(`- Plan: \`${rel(planPath(t))}\`${planOf(t).exists ? '' : ' (not written yet)'}`);
+  o.push(`- Base branch: \`${CFG.git.base}\`. Branch: \`${BRANCH}${t.id}-…\``, '');
+  o.push('## The task', '');
+  o.push(t.body.replace(/\n## Log[\s\S]*$/, '').trim(), '');
+  const rels = relevantDecisions(ctx, t.id);
+  o.push('## Decisions you must apply', '');
+  o.push('Apply decided rules only. Keep decision references in the task and plan. Follow the project instructions in CLAUDE.md for code style. If a rule looks wrong for this task, stop and report it.', '');
+  for (const r of rels.filter(x => x.tier === 'must')) {
+    const d = ctx.decisions.get(r.id);
+    if (!d) continue;
+    o.push(`### ${d.id} · ${d.title} [${d.status}]`, '', `Why it is here: ${r.why}. File: \`${rel(d.file)}\``, '');
+    if (d.status === 'decided') o.push(decisionText(d), '');
+    else o.push(`Not decided. ${t.placeholders.includes(d.id) ? 'Build with marked placeholder config for it.' : 'Do not build what it would decide.'}`, '');
+  }
+  const maybe = rels.filter(x => x.tier === 'maybe');
+  if (maybe.length) { o.push('## Also in scope (read the file if your change touches it)', ''); for (const r of maybe) o.push(`- **${r.id}** ${ctx.decisions.get(r.id)?.title} — ${r.why} — \`${rel(ctx.decisions.get(r.id)!.file)}\``); o.push(''); }
+  const gen = rels.filter(x => x.tier === 'general');
+  if (gen.length) { o.push('## General rules (scope all)', ''); for (const r of gen) o.push(`- **${r.id}** ${ctx.decisions.get(r.id)?.title}`); o.push(''); }
+  const up = t.blockedBy.map(b => ctx.tasks.get(b.id)).filter(Boolean) as Task[];
+  if (up.length || t.consumes.length) {
+    o.push('## What you build on', '');
+    for (const u of up) o.push(`- **${u.id}** ${u.title} [${PHASE_LABEL[ctx.states.get(u.id)!.phase]}]${u.produces.length ? ' — produces ' + u.produces.join(', ') : ''} — \`${rel(u.file)}\``);
+    for (const a of t.consumes) {
+      const by = [...ctx.tasks.values()].filter(x => x.id !== t.id && x.produces.includes(a));
+      o.push(`- consumes \`${a}\` from ${by.map(x => x.id).join(', ') || 'nobody yet'}`);
+    }
+    o.push('');
+  }
+  if (t.produces.length) o.push('## What you must produce', '', ...t.produces.map(p => `- \`${p}\`: other tasks consume it, so its name and shape are a contract`), '');
+  if (t.criteria.length) {
+    o.push(`## Criteria (${REQ})`, '');
+    for (const p of t.criteria) o.push(`- **${p}** ${ctx.criteria.get(p)?.text ?? `(not in ${CFG.paths.criteria})`}`);
+    o.push('');
+  }
+  if (t.refs.length) {
+    o.push('## Architecture sections it builds', '');
+    for (const r of t.refs) {
+      const sec = refSection(r);
+      if (!sec) { o.push(`### ${r}`, '', `_Could not locate the section; read it in ${CFG.paths.architecture}._`, ''); continue; }
+      o.push(`### ${r} — ${rel(sec.file)} › ${sec.heading}`, '', sec.text, '');
+    }
+  }
+  const qs = [...ctx.questions.values()].filter(q => q.blocks.includes(t.id) || t.questions.includes(q.id));
+  if (qs.length) {
+    o.push('## Questions', '');
+    for (const q of qs) {
+      const ans = section(parseDoc(readFileSync(q.file, 'utf8')).body, 'Answer');
+      o.push(`- **${q.id}** ${q.title} [${q.status}]${ans ? ' — ' + ans.replace(/\n+/g, ' ') : ''}`);
+    }
+    o.push('');
+  }
+  o.push(...languageRules());
+  const p = planOf(t);
+  if (p.exists && p.ledger.length) o.push('## Ledger so far', '', ...p.ledger, '');
+  return o.join('\n');
+}
+
+function briefEpic(ctx: Ctx, e: Epic): string {
+  const o: string[] = [];
+  const dirName = basename(e.dir);
+  const stageRoot = join('.bosun', 'staging', e.id);
+  o.push(`# Planner brief · ${e.id} · ${e.title}`, '');
+  const decEpic = CFG.ids.decision_epic ? ctx.epics.get(CFG.ids.decision_epic) : undefined;
+  o.push(`Generated by \`bosun brief ${e.id}\` on ${nowStamp()} UTC. Rules: \`.claude/skills/bosun/references/breakdown.md\` and \`${DELIVERY_REL}/README.md\`.`, '');
+  o.push('## Where to write', '');
+  o.push(`- New task files: \`${stageRoot}/${DELIVERY_REL}/epics/${dirName}/<ID>-<slug>.md\``);
+  if (decEpic) o.push(`- New decision and spike tasks (${decEpic.id}): \`${stageRoot}/${DELIVERY_REL}/epics/${basename(decEpic.dir)}/\``);
+  o.push(`- New questions: \`${stageRoot}/${DELIVERY_REL}/questions/\`. New decisions: \`${stageRoot}/${DECISIONS_REL}/${NEW_DEC_KIND}/\``);
+  const shared = [decEpic?.prefix, Q_PREFIX, NEW_DEC].filter(Boolean);
+  o.push(`- Task IDs: this epic owns the prefix ${e.prefix}; the next free one is ${nextIds(e.prefix, 1)[0]}. For shared IDs (${shared.join(', ')}), reserve first: \`${RUN} reserve ${shared[0]} 1 --for ${e.id}\`. Never pick a number by hand.`);
+  o.push('- Never edit a file outside the staging folder. Edits to existing tasks in other epics go in your report as proposed changes.');
+  o.push(`- Check your work with \`${RUN} check --staging ${e.id}\` until it has no errors.`, '');
+  o.push('## The epic (with its discussion)', '', e.body.trim(), '');
+  const crit = [...ctx.criteria.values()].filter(c => e.groups.includes(c.group));
+  if (crit.length) {
+    o.push(`## Criteria to trace (${REQ})`, '', 'Each must end up in at least one AC trace.', '');
+    for (const c of crit) o.push(`- **${c.id}** (group ${c.group} ${c.groupTitle}) ${c.text}`);
+    o.push('');
+  }
+  const broad = new Set(CFG.scope.broad);
+  const mods = new Set(e.modules);
+  const decs = [...ctx.decisions.values()].filter(d => d.scope.some(s => mods.has(s)) && d.status !== 'superseded' && d.status !== 'rejected');
+  o.push('## Decisions in its modules', '');
+  for (const d of decs.sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }))) {
+    const specific = d.scope.some(s => mods.has(s) && !broad.has(s));
+    o.push(`- **${d.id}** [${d.status}${specific ? '' : ', broad scope'}] ${d.title} — scope ${d.scope.join(', ')} — \`${rel(d.file)}\``);
+  }
+  o.push('', `Open and proposed ones go in \`waits_on\` (or \`placeholders\` when only a parameter). Decided ones go in \`decisions\`. Scope \`all\`: ${[...ctx.decisions.values()].filter(d => d.scope.includes('all') && d.status === 'decided').map(d => d.id).join(', ')}.`, '');
+  const art = [...ctx.tasks.values()].filter(t => t.status !== 'dropped' && t.produces.length);
+  o.push('## Artifacts other tasks already produce (consume them, and add the producer to blocked_by)', '');
+  o.push(...(art.length ? art.map(t => `- ${t.id} (${t.epic}): ${t.produces.join(', ')}`) : ['- none recorded yet']), '');
+  o.push('## Tasks in the epics it depends on', '');
+  for (const d of e.dependsOn) {
+    const ts = [...ctx.tasks.values()].filter(t => t.epic === d && t.status !== 'dropped');
+    o.push(`### ${d} · ${ctx.epics.get(d)?.title ?? '?'}`, '');
+    o.push(...(ts.length ? ts.map(t => `- **${t.id}** ${t.title} [${t.kind}/${t.area}] touches ${t.touches.join(', ') || '—'}${t.contract ? ' · contract ' + t.contract : ''}`) : ['- not broken down yet']), '');
+  }
+  const ownTasks = [...ctx.tasks.values()].filter(t => t.epic === e.id);
+  if (ownTasks.length) o.push('## Tasks this epic already has (add to them; never renumber)', '', ...ownTasks.map(t => `- **${t.id}** ${t.title} [${t.status}]`), '');
+  return o.join('\n');
+}
+
+// ---------- review pack ----------
+
+function cmdReviewPack(ctx: Ctx, t: Task): string {
+  const o: string[] = [];
+  const base = baseRef();
+  o.push(`# Review pack · ${t.id} · ${t.title}`, '');
+  o.push(`Generated by \`bosun review-pack ${t.id}\` on ${nowStamp()} UTC against \`${base}\`. Review the diff (\`git diff ${base}...HEAD\`) against this pack.`, '');
+  o.push('## Acceptance criteria and their evidence', '');
+  for (const a of t.ac) {
+    if (a.struck) continue;
+    o.push(`- [${a.done ? 'x' : ' '}] **AC${a.n}** · ${a.trace.join(', ')} · ${a.verify.join(', ')} — ${a.text.replace(/\n/g, ' / ')}`);
+    o.push(...(a.evidence.length ? a.evidence.map(e => `  → ${e}`) : ['  → (no evidence yet)']));
+  }
+  o.push('');
+  const rels = relevantDecisions(ctx, t.id).filter(r => r.tier === 'must');
+  o.push('## Decision rules the change must follow', '');
+  for (const r of rels) {
+    const d = ctx.decisions.get(r.id);
+    if (!d) continue;
+    o.push(`### ${d.id} · ${d.title} [${d.status}]`, '');
+    o.push(d.status === 'decided' ? decisionText(d) : '_Not decided: nothing it would decide may be built._', '');
+  }
+  const p = planOf(t);
+  const changed = (git(['diff', '--name-only', `${base}...HEAD`]) ?? '').split('\n').filter(Boolean);
+  o.push('## Plan against the diff', '');
+  if (p.exists) {
+    o.push(...p.steps.map(s => `- Step ${s.n} · ${s.acs.map(n => 'AC' + n).join(', ') || '—'} · ${s.title}`), '');
+    const planned = new Set(p.files);
+    const inPlan = (f: string) => planned.has(f) || [...planned].some(x => x.endsWith('/') && f.startsWith(x));
+    const drift = changed.filter(f => !f.startsWith(DELIVERY_REL + '/') && !inPlan(f));
+    const untouched = p.files.filter(f => !changed.some(c => c === f || (f.endsWith('/') && c.startsWith(f))));
+    o.push(`- Changed but not in the plan: ${drift.length ? drift.map(f => '`' + f + '`').join(', ') : 'none'}`);
+    o.push(`- In the plan but not changed: ${untouched.length ? untouched.map(f => '`' + f + '`').join(', ') : 'none'}`, '');
+  } else o.push('_No plan file._', '');
+  const stat = git(['diff', '--stat', `${base}...HEAD`]);
+  o.push('## Diff stat', '', '```', (stat || '(no changes against the base branch)').trim(), '```', '');
+  if (t.produces.length || t.consumes.length) o.push('## Contracts', '', `- Produces: ${t.produces.join(', ') || '—'}`, `- Consumes: ${t.consumes.join(', ') || '—'}`, '');
+  if (p.rulings.length) o.push('## Rulings made during the build', '', ...p.rulings.map(r => r.line), '');
+  o.push('## Gate', '');
+  const g = gate(ctx, 'done', t.id);
+  o.push(...g.map(l => `- ${l.level === 'ok' ? '✓' : l.level === 'fail' ? '✖' : '⚠'} ${l.msg}`), '');
+  o.push(...languageRules());
+  return o.join('\n');
+}
+
+function cmdPrBody(ctx: Ctx, t: Task) {
+  const o: string[] = [];
+  o.push(`Task: [${t.id} · ${t.title}](${rel(t.file)})`);
+  if (planOf(t).exists || needsPlan(t)) o.push(`Plan: [${rel(planPath(t))}](${rel(planPath(t))})`);
+  o.push('', '## Acceptance criteria', '');
+  for (const a of t.ac) if (!a.struck) o.push(`- [${a.done ? 'x' : ' '}] **AC${a.n}** · ${a.trace.join(', ')} · ${a.verify.join(', ')} — ${a.text.replace(/\n/g, ' / ')}`);
+  const applied = [...appliedIds(t)];
+  if (applied.length) o.push('', `Decisions applied: ${applied.join(', ')}`);
+  if (t.produces.length) o.push(`Produces: ${t.produces.join(', ')}`);
+  if (t.blockedBy.length) o.push(`Builds on: ${t.blockedBy.map(b => b.id + (b.contract ? '#contract' : '')).join(', ')}`);
+  o.push('', t.status === 'done' ? '`status: done` is on this branch: merging closes the task.' : 'Not done yet: run `/bosun done ' + t.id + '` on this branch before asking for review.');
+  console.log(o.join('\n'));
+}
+
+// ---------- ledger ----------
+
+function cmdLedger(ctx: Ctx, t: Task, args: string[]) {
+  const p = planOf(t);
+  const val = (flag: string) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
+  const add = val('--add'), ruling = val('--ruling'), promote = val('--promote');
+  if (!add && !ruling && !promote) {
+    if (!p.exists) { console.log(`${t.id}: no plan yet, so no ledger (${rel(p.file)})`); return; }
+    console.log(`${t.id} ledger (${rel(p.file)}):`);
+    console.log(p.ledger.length ? p.ledger.join('\n') : '  empty');
+    const u = unpromoted(t, ctx.decisions);
+    if (u.length) console.log(`\nArchitectural rulings still to promote with /bosun decide new: ${u.map(r => 'R' + r.n).join(', ')}`);
+    return;
+  }
+  if (!p.exists) { console.error(`${t.id} has no plan: write ${rel(p.file)} first`); process.exit(1); }
+  let text = readFileSync(p.file, 'utf8');
+  if (!/^## Ledger/m.test(text)) text = text.replace(/\s*$/, '\n\n## Ledger\n');
+  const lines = text.split('\n');
+  const i = lines.findIndex(l => /^## Ledger/.test(l));
+  let j = i + 1;
+  while (j < lines.length && !/^##\s/.test(lines[j])) j++;
+  while (j > i + 1 && !lines[j - 1].trim()) j--;
+  if (promote) {
+    const target = val('--to');
+    if (!target || !isDecisionId(target)) { console.error('usage: ledger <TASK> --promote R2 --to <DECISION>'); process.exit(1); }
+    if (!ctx.decisions.has(target)) { console.error(`${target} does not exist: write it first with /bosun decide new`); process.exit(1); }
+    const n = Number(promote.replace(/^R/, ''));
+    const k = lines.findIndex(l => l.match(RULING_RE)?.[1] === String(n));
+    if (k < 0) { console.error(`no ruling R${n}`); process.exit(1); }
+    lines[k] = lines[k].replace(/\s*→\s*\S+\s*$/, '') + ` → ${target}`;
+  } else if (ruling) {
+    const n = Math.max(0, ...p.rulings.map(r => r.n)) + 1;
+    lines.splice(j, 0, `- **R${n}** · ${args.includes('--architectural') ? 'architectural' : 'local'} · ${today()} · ${ruling}`);
+  } else {
+    lines.splice(j, 0, `- ${nowStamp()} · ${add}`);
+  }
+  writeFileSync(p.file, lines.join('\n'));
+  console.log(`updated ${rel(p.file)}`);
+}
+
+// ---------- standup ----------
+
+function parseSince(s: string): Date {
+  const m = s.match(/^(\d+)([hd])$/);
+  if (m) return new Date(Date.now() - Number(m[1]) * (m[2] === 'h' ? 3600e3 : 86400e3));
+  const d = new Date(s);
+  if (isNaN(+d)) { console.error(`--since: "${s}" is not 24h, 3d or a date`); process.exit(1); }
+  return d;
+}
+
+function cmdStandup(ctx: Ctx, sinceArg: string) {
+  const since = parseSince(sinceArg);
+  const iso = since.toISOString();
+  const L: string[] = [`# Standup since ${iso.slice(0, 16).replace('T', ' ')} UTC`, ''];
+  const log = git(['log', `--since=${iso}`, '-p', '--no-color', '--format=@@@%an', '--', `${DELIVERY_REL}/epics`]) ?? '';
+  let author = '', file = '';
+  const finished = new Map<string, string>(), dropped = new Map<string, string>(), added = new Map<string, string>();
+  for (const line of log.split('\n')) {
+    if (line.startsWith('@@@')) author = line.slice(3);
+    else if (line.startsWith('+++ ')) file = line.slice(6);
+    else if (line.startsWith('--- /dev/null')) file = '';
+    else if (line === '+status: done') { const id = basename(file).match(TASK_FILE_RE)?.[1]; if (id && !finished.has(id)) finished.set(id, author); }
+    else if (line === '+status: dropped') { const id = basename(file).match(TASK_FILE_RE)?.[1]; if (id) dropped.set(id, author); }
+  }
+  const addedLog = git(['log', `--since=${iso}`, '--diff-filter=A', '--name-only', '--format=@@@%an', '--', `${DELIVERY_REL}/epics`]) ?? '';
+  for (const line of addedLog.split('\n')) {
+    if (line.startsWith('@@@')) author = line.slice(3);
+    else { const id = basename(line).match(TASK_FILE_RE)?.[1]; if (id && line.endsWith('.md') && !line.includes('/plans/')) added.set(id, author); }
+  }
+  const title = (id: string) => ctx.tasks.get(id)?.title ?? '';
+  L.push('## Done', '');
+  L.push(...(finished.size ? [...finished].map(([id, a]) => `- ${id} ${title(id)} (${a})`) : ['- nothing']), '');
+  const merged = gh(['pr', 'list', '--state', 'merged', '--search', `merged:>=${iso.slice(0, 10)}`, '--limit', '50', '--json', 'number,title,author,headRefName']);
+  if (merged) { try { const prs = JSON.parse(merged); if (prs.length) L.push('Merged pull requests:', ...prs.map((p: any) => `- #${p.number} ${p.title} (@${p.author?.login})`), ''); } catch { /* ignore */ } }
+  L.push('## In flight', '');
+  const { ready, inFlight } = rank(ctx);
+  L.push(...(inFlight.length ? inFlight.map(id => { const s = ctx.states.get(id)!; return `- ${id} ${title(id)} — ${PHASE_LABEL[s.phase]} ${s.work?.pr ? 'PR #' + s.work.pr : s.work?.branch ?? ''}${who(s)}${s.flags.length ? ' · ⚠ ' + flagText(s) : ''}`; }) : ['- nothing']), '');
+  L.push('## Ready to take', '');
+  L.push(`${ready.length} task(s) ready.${ready.length ? ' Best:' : ''}`);
+  for (const r of ready.slice(0, 3)) L.push(`- ${r.id} ${title(r.id)} — ${r.reasons.join(' · ')}`);
+  L.push('');
+  const DOC_FILE_RE = new RegExp(`^(${DEC_SRC}|${escRe(Q_PREFIX)}-\\d+)-`);
+  const changedDocs = (dir: string) => [...new Set((git(['log', `--since=${iso}`, '--name-only', '--format=', '--', dir]) ?? '').split('\n').filter(Boolean).map(f => basename(f).match(DOC_FILE_RE)?.[1]).filter(Boolean) as string[])];
+  const decs = changedDocs(DECISIONS_REL), qs = changedDocs(`${DELIVERY_REL}/questions`);
+  if (decs.length || qs.length || added.size || dropped.size) {
+    L.push('## Plan changes', '');
+    const cap = (xs: string[], n = 12) => xs.length > n ? xs.slice(0, n).join(', ') + ` and ${xs.length - n} more` : xs.join(', ');
+    if (decs.length) L.push(`- Decisions changed: ${cap(decs.sort((x, y) => x.localeCompare(y, 'en', { numeric: true })).map(d => `${d} [${ctx.decisions.get(d)?.status ?? '?'}]`))}`);
+    if (qs.length) L.push(`- Questions changed: ${qs.map(q => `${q} [${ctx.questions.get(q)?.status ?? '?'}]`).join(', ')}`);
+    if (added.size) L.push(`- New tasks: ${cap([...added.keys()])}`);
+    if (dropped.size) L.push(`- Dropped: ${[...dropped.keys()].join(', ')}`);
+    L.push('');
+  }
+  L.push('## Needs attention', '');
+  const att: string[] = [];
+  for (const [id, s] of ctx.states) if ((s.phase === 'progress' || s.phase === 'review') && s.stale.length) att.push(`- ${id} is in flight but stale: ${s.stale.join(', ')} changed`);
+  for (const [id, pr] of ctx.merged) { const t = ctx.tasks.get(id); if (t?.status === 'todo' && !ctx.states.get(id)?.work) att.push(`- ${id}: PR #${pr} is merged but the task is not done; finish it with /bosun done`); }
+  for (const [id, set] of holders(ctx).slice(0, 3)) att.push(`- ${holderLine(ctx, id, set.size)}`);
+  const openQ = [...ctx.questions.values()].filter(q => q.status === 'open');
+  if (openQ.length) att.push(`- Open questions: ${openQ.map(q => `${q.id} (ask ${q.ask})`).join(', ')}`);
+  L.push(...(att.length ? att : ['- nothing']));
+  console.log(L.join('\n'));
+}
+
+// ---------- IDs: next free, reservations, staging ----------
+
+const RESERVATIONS = join(STAGING_DIR, 'reservations.json');
+interface Reservation { id: string; for: string; at: string }
+const readReservations = (): Reservation[] => (existsSync(RESERVATIONS) ? JSON.parse(readFileSync(RESERVATIONS, 'utf8')) : []);
+
+function sleep(ms: number) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+function withLock<T>(fn: () => T): T {
+  mkdirSync(STAGING_DIR, { recursive: true });
+  const lock = join(STAGING_DIR, '.lock');
+  for (let i = 0; ; i++) {
+    try { mkdirSync(lock); break; } catch {
+      if (i > 200) { console.error(`could not lock ${rel(lock)}: remove it if no bosun is running`); process.exit(1); }
+      sleep(25);
+    }
+  }
+  try { return fn(); } finally { rmSync(lock, { recursive: true, force: true }); }
+}
+
+// Next free IDs for a task prefix, an epic (→ its prefix), the question prefix or the new-decision prefix. Counts the repo, every staging set and every reservation.
+function nextIds(kind: string, n: number): string[] {
+  const saved = STAGES; STAGES = stageKeys();
+  const savedProblems = problems.length;
+  const { tasks, epics } = loadTasks();
+  const decisions = loadDecisions();
+  const questions = loadQuestions();
+  problems.length = savedProblems; STAGES = saved;
+  let prefix = kind, pad = 2, ids: string[];
+  if (epics.has(kind)) prefix = epics.get(kind)!.prefix;
+  if (prefix === Q_PREFIX) { pad = 3; ids = [...questions.keys()]; }
+  else if (prefix === NEW_DEC) { pad = 3; ids = [...decisions.keys()]; }
+  else {
+    if (![...epics.values()].some(e => e.prefix === prefix)) { console.error(`${prefix} is not an epic, an epic's task prefix, ${Q_PREFIX} (questions) or ${NEW_DEC} (decisions)`); process.exit(1); }
+    ids = [...tasks.keys()];
+  }
+  ids = [...ids, ...readReservations().map(r => r.id)];
+  const re = new RegExp(`^${escRe(prefix)}-(\\d+)$`);
+  const max = Math.max(0, ...ids.map(i => Number(i.match(re)?.[1] ?? 0)));
+  return Array.from({ length: n }, (_, k) => `${prefix}-${String(max + 1 + k).padStart(pad, '0')}`);
+}
+
+function cmdReserve(kind: string, n: number, forKey: string) {
+  const ids = withLock(() => {
+    const got = nextIds(kind, n);
+    const all = readReservations();
+    for (const id of got) all.push({ id, for: forKey, at: new Date().toISOString() });
+    writeFileSync(RESERVATIONS, JSON.stringify(all, null, 2));
+    return got;
+  });
+  console.log(ids.join('\n'));
+}
+
+function walkFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const n of readdirSync(dir)) { const f = join(dir, n); statSync(f).isDirectory() ? out.push(...walkFiles(f)) : out.push(f); }
+  return out;
+}
+
+function cmdStageList() {
+  const keys = stageKeys();
+  if (!keys.length) { console.log('Nothing staged.'); return; }
+  for (const k of keys) {
+    const root = join(STAGING_DIR, k);
+    const files = walkFiles(root).map(f => relative(root, f));
+    console.log(`${k}: ${files.length} file(s)`);
+    for (const f of files) console.log(`  ${existsSync(join(ROOT, f)) ? 'changes' : 'new    '}  ${f}`);
+  }
+  const res = readReservations();
+  if (res.length) console.log(`\nReserved IDs: ${res.map(r => `${r.id} (${r.for})`).join(', ')}`);
+}
+
+function cmdStageApply(keyArg: string, force: boolean): number {
+  const keys = keyArg === 'all' ? stageKeys() : [keyArg];
+  for (const k of keys) {
+    const root = join(STAGING_DIR, k);
+    if (!existsSync(root)) { console.error(`nothing staged for ${k}`); return 1; }
+    problems.length = 0; planCache.clear();
+    STAGES = [k];
+    const ctx = load(false);
+    check(ctx);
+    const errors = problems.filter(p => p.level === 'error');
+    if (errors.length && !force) {
+      console.log(`${k}: not applied, check --staging ${k} has errors:`);
+      printProblems();
+      return 1;
+    }
+    const files = walkFiles(root).map(f => relative(root, f));
+    cpSync(root, ROOT, { recursive: true });
+    rmSync(root, { recursive: true, force: true });
+    withLock(() => { if (existsSync(RESERVATIONS)) writeFileSync(RESERVATIONS, JSON.stringify(readReservations().filter(r => r.for !== k), null, 2)); });
+    console.log(`${k}: applied ${files.length} file(s)`);
+    for (const f of files) console.log(`  ${f}`);
+  }
+  if (!stageKeys().length && existsSync(RESERVATIONS)) rmSync(RESERVATIONS);
+  return 0;
+}
+
+// ---------- Linear: a one-way mirror of the plan (repo → Linear) ----------
+// Epics become projects, tasks become issues. The computed state picks the column; blocked_by becomes
+// "blocks" relations. Only issues carrying the sync label (config linear.label) are touched, and edits made in Linear to
+// what the sync owns (title, description, state, its labels, project, priority) are overwritten.
+
+const LINEAR_API = 'https://api.linear.app/graphql';
+
+// The board is computed from the checkout the sync runs in: the task files of the current branch (on a task branch a
+// task is done before its merge), the task branches as of the last fetch, and the pull requests gh can list. Run
+// anywhere but on a clean base branch level with the remote, a sync would move cards to the wrong states.
+const SYNC_INPUTS = [DELIVERY_REL, DECISIONS_REL, '.bosun/config.json', ...(SELF === SCRIPT ? [] : [dirname(SELF)])];
+
+function localSyncProblem(): string | null {
+  const { base, remote } = CFG.git;
+  const branch = currentBranch();
+  if (branch !== base) return `this checkout is on ${branch ?? 'no branch'}: switch to ${base}`;
+  const changes = git(['status', '--porcelain', '--', ...SYNC_INPUTS]);
+  if (changes === null) return 'git status failed';
+  if (changes.trim()) return `${SYNC_INPUTS.join(', ')} have uncommitted changes: commit them on a task branch, or remove them`;
+  if (run('git', ['fetch', '--prune', '--quiet', remote], 60000) === null) return `git fetch ${remote} failed`;
+  if (git(['rev-parse', 'HEAD'])?.trim() !== git(['rev-parse', `${remote}/${base}`])?.trim()) return `${base} is not level with ${remote}/${base}: run git pull --ff-only, or push what only this checkout has through a pull request`;
+  return null;
+}
+
+function refuseLocalSync(problem: string): never {
+  console.error(`Not syncing to Linear from this checkout: ${problem}.`);
+  console.error(`The board is computed from the checkout the sync runs in, so a local sync runs only on a clean ${CFG.git.base} level with ${CFG.git.remote}/${CFG.git.base}, with gh logged in.`);
+  console.error('To preview from here: sync linear --dry-run. To refresh the board now: run the "Linear sync" workflow on GitHub (Actions → Linear sync → Run workflow).');
+  process.exit(1);
+}
+
+function linearKey(): string | null {
+  if (process.env.LINEAR_API_KEY) return process.env.LINEAR_API_KEY.trim();
+  const f = join(ROOT, '.env');
+  if (!existsSync(f)) return null;
+  const m = readFileSync(f, 'utf8').match(/^\s*LINEAR_API_KEY\s*=\s*["']?([^"'\s]+)/m);
+  return m ? m[1] : null;
+}
+
+async function lq(key: string, query: string, variables: any = {}): Promise<any> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(LINEAR_API, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: key }, body: JSON.stringify({ query, variables }) });
+    const body: any = await res.json().catch(() => ({}));
+    const limited = res.status === 429 || (body.errors ?? []).some((e: any) => e.extensions?.code === 'RATELIMITED');
+    if (limited && attempt < 4) { await new Promise(r => setTimeout(r, 3000 * (attempt + 1))); continue; }
+    if (!res.ok || body.errors) throw new Error(`Linear API: ${(body.errors ?? []).map((e: any) => [e.message, e.extensions?.userPresentableMessage, JSON.stringify(e.extensions?.validationErrors ?? '')].filter(x => x && x !== '""').join(' — ')).join('; ') || res.status}\n  in: ${query.trim().split('\n')[0].slice(0, 90)}`);
+    return body.data;
+  }
+}
+
+async function pool<T>(items: T[], size: number, fn: (x: T) => Promise<void>) {
+  const queue = [...items];
+  await Promise.all(Array.from({ length: Math.min(size, queue.length) }, async () => { while (queue.length) await fn(queue.shift()!); }));
+}
+
+// The longest chain of open tasks, from the root with the longest chain behind it.
+function criticalPath(ctx: Ctx): string[] {
+  const wv = waves(ctx.tasks);
+  const openIds = [...ctx.tasks.values()].filter(open).map(t => t.id);
+  const roots = openIds.filter(id => (wv.get(id) ?? 0) === 0).sort((a, b) => ctx.chain.get(b)! - ctx.chain.get(a)!);
+  const path: string[] = [];
+  let cur: string | undefined = roots[0];
+  while (cur) { path.push(cur); cur = (ctx.deps.get(cur) ?? []).filter(d => open(ctx.tasks.get(d)!)).sort((a, b) => ctx.chain.get(b)! - ctx.chain.get(a)!)[0]; }
+  return path;
+}
+
+function repoUrl(): string {
+  if (CFG.linear.repo_url) return CFG.linear.repo_url.replace(/\/$/, '');
+  const u = git(['remote', 'get-url', CFG.git.remote])?.trim() ?? '';
+  const m = u.match(/github\.com[:/](.+?)(?:\.git)?$/);
+  return m ? `https://github.com/${m[1]}` : '';
+}
+
+const hash = (s: string) => createHash('sha1').update(s).digest('hex').slice(0, 10);
+const FOOTER_RE = /bosun:([^\s:`]+):([0-9a-f]{10})/;
+const footer = (id: string, h: string) => `\n\n---\n*Mirrored from the repo by \`bosun sync linear\`. Change the file in the repo, not this card: edits here are overwritten.*  \n\`bosun:${id}:${h}\``;
+
+function linearIssueBody(ctx: Ctx, t: Task, repo: string): string {
+  const s = ctx.states.get(t.id)!;
+  const blob = (f: string) => `${repo}/blob/${CFG.git.base}/${rel(f)}`;
+  const o: string[] = [];
+  o.push(`**${PHASE_LABEL[s.phase]}**${s.flags.length ? ' · ' + flagText(s) : ''}${t.placeholders.length ? ' · 🧩 ' + t.placeholders.join(', ') : ''}`);
+  o.push(`[Task file](${blob(t.file)}) · ${t.kind} · ${t.area} · touches ${t.touches.join(', ') || '—'}${s.work?.pr ? ` · [PR #${s.work.pr}](${repo}/pull/${s.work.pr})` : ''}`);
+  const wait: string[] = [];
+  for (const b of s.blockers) { const bt = ctx.tasks.get(b.replace(/#contract$/, '')); wait.push(`- ⛔ **${b}** ${bt?.title ?? ''}${b.endsWith('#contract') ? ' (its API contract)' : ''}`); }
+  for (const d of s.decisionsOpen) { const dd = ctx.decisions.get(d); wait.push(`- ⚖️ **${d}** ${dd?.title ?? ''} [${dd?.status ?? '?'}]${dd ? ` — [decision](${blob(dd.file)})` : ''}`); }
+  for (const q of s.questionsOpen) { const qq = ctx.questions.get(q); wait.push(`- ❓ **${q}** ${qq?.title ?? ''} (ask ${qq?.ask ?? '?'})`); }
+  for (const d of s.stale) wait.push(`- ♻️ **${d}** changed after this task was written: it needs a re-check`);
+  for (const d of t.placeholders) wait.push(`- 🧩 **${d}** ${ctx.decisions.get(d)?.title ?? ''}: built with placeholder values until decided`);
+  if (wait.length) o.push('', '**Waiting on**', ...wait);
+  if (t.produces.length) o.push('', `**Produces:** ${t.produces.map(p => '`' + p + '`').join(', ')}`);
+  if (t.consumes.length) o.push(`**Consumes:** ${t.consumes.map(p => '`' + p + '`').join(', ')}`);
+  for (const name of ['Context', 'Requirements']) { const sec = section(t.body, name); if (sec) o.push('', `### ${name}`, sec); }
+  const live = t.ac.filter(a => !a.struck);
+  if (live.length) {
+    o.push('', '### Acceptance criteria');
+    for (const a of live) {
+      const lines = a.text.split('\n');
+      o.push(`- [${a.done ? 'x' : ' '}] **AC${a.n}** · ${a.trace.join(', ')} · ${a.verify.join(', ')} — ${lines[0]}`);
+      for (const l of [...lines.slice(1), ...a.evidence.map(e => '→ ' + e)]) o.push(`  ${l}`);
+    }
+  }
+  return o.join('\n');
+}
+
+function linearProjectBody(e: Epic, repo: string): string {
+  const o: string[] = [];
+  o.push(`[EPIC.md](${repo}/blob/${CFG.git.base}/${rel(e.file)}) · prefix ${e.prefix} · modules ${e.modules.join(', ') || '—'} · depends on ${e.dependsOn.join(', ') || '—'}`);
+  o.push(`Discussed: ${e.discussed ?? 'not yet'} · Verified: ${e.verified ?? 'not yet'}`);
+  for (const name of ['Goal', 'Scope', 'Out of scope', 'Exit criteria']) { const sec = section(e.body, name); if (sec) o.push('', `### ${name}`, sec); }
+  return o.join('\n');
+}
+
+async function cmdSyncLinear(ctx: Ctx, dry: boolean) {
+  const key = linearKey();
+  if (!key) { console.error('No LINEAR_API_KEY: set it in the environment or in .env (never commit it).'); process.exit(1); }
+  const teamKey = CFG.linear.team;
+  if (!teamKey) { console.error('Set linear.team in .bosun/config.json (the team key, for example ENG).'); process.exit(1); }
+  const repo = repoUrl();
+  const say = (m: string) => console.log(dry ? `[dry-run] ${m}` : m);
+  const stats = { created: 0, updated: 0, unchanged: 0, canceled: 0, relAdded: 0, relRemoved: 0, links: 0, projects: 0, labels: 0 };
+
+  // Team, states, labels, users, projects.
+  const tq = await lq(key, `query($k: String!) { teams(filter: { key: { eq: $k } }) { nodes { id key states { nodes { id name } } } } }`, { k: teamKey });
+  const team = tq.teams.nodes[0];
+  if (!team) { console.error(`No Linear team with key ${teamKey}.`); process.exit(1); }
+  team.labels = (await lq(key, `query($id: String!) { team(id: $id) { labels(first: 250) { nodes { id name } } } }`, { id: team.id })).team.labels;
+  team.projects = (await lq(key, `query($id: String!) { team(id: $id) { projects(first: 100) { nodes { id name content } } } }`, { id: team.id })).team.projects;
+  const td = await lq(key, `{ users(first: 100) { nodes { id name displayName email active } } }`);
+  const stateId = new Map<string, string>(team.states.nodes.map((s: any) => [s.name, s.id]));
+  for (const [phase, name] of Object.entries(CFG.linear.states)) if (!stateId.has(name as string)) { console.error(`Linear team ${teamKey} has no state "${name}" (for ${phase}). Add it, or change linear.states.`); process.exit(1); }
+  const labelId = new Map<string, string>(team.labels.nodes.map((l: any) => [l.name, l.id]));
+
+  // Labels the sync owns.
+  // Linear refuses emoji in label names.
+  const flagLabel: Record<string, string> = { blocked: 'blocked', decision: 'waits on decision', question: 'needs an answer', stale: 'stale' };
+  const color = (n: string) => n === LABEL ? '#95a2b3' : n.startsWith('kind:') ? '#5e6ad2' : n.startsWith('area:') ? '#26b5ce' : n.includes('critical') ? '#eb5757' : '#f2994a';
+  const owned = new Set<string>([LABEL, 'critical path', 'placeholders', ...Object.values(flagLabel), ...KINDS.map(k => 'kind:' + k), ...AREAS.map(a => 'area:' + a)]);
+  for (const name of owned) {
+    if (labelId.has(name)) continue;
+    stats.labels++;
+    if (dry) { say(`create label ${name}`); labelId.set(name, `new:${name}`); continue; }
+    const r = await lq(key, `mutation($i: IssueLabelCreateInput!) { issueLabelCreate(input: $i) { issueLabel { id } } }`, { i: { name, color: color(name), teamId: team.id } });
+    labelId.set(name, r.issueLabelCreate.issueLabel.id);
+  }
+  const ownedIds = new Set([...owned].map(n => labelId.get(n)!));
+
+  // Projects, one per epic.
+  const projectId = new Map<string, string>();
+  for (const e of ctx.epics.values()) {
+    const name = `${e.id} · ${e.title}`;
+    const body = linearProjectBody(e, repo);
+    const content = body + footer(e.id, hash(name + body));
+    const description = (section(e.body, 'Goal') ?? e.title).replace(/\s+/g, ' ').slice(0, 250);
+    const cur = team.projects.nodes.find((p: any) => p.name.startsWith(e.id + ' ·') || (p.content ?? '').match(FOOTER_RE)?.[1] === e.id);
+    if (!cur) {
+      stats.projects++;
+      if (dry) { say(`create project ${name}`); projectId.set(e.id, `new:${e.id}`); continue; }
+      const r = await lq(key, `mutation($i: ProjectCreateInput!) { projectCreate(input: $i) { project { id } } }`, { i: { name, description, content, teamIds: [team.id] } });
+      projectId.set(e.id, r.projectCreate.project.id);
+      continue;
+    }
+    projectId.set(e.id, cur.id);
+    if ((cur.content ?? '').match(FOOTER_RE)?.[2] !== hash(name + body) || cur.name !== name) {
+      stats.projects++;
+      if (dry) say(`update project ${name}`);
+      else await lq(key, `mutation($id: String!, $i: ProjectUpdateInput!) { projectUpdate(id: $id, input: $i) { success } }`, { id: cur.id, i: { name, description, content } });
+    }
+  }
+
+  // Issues the sync manages: those with the sync label.
+  const existing: any[] = [];
+  if (!labelId.get(LABEL)!.startsWith('new:')) {
+    let after: string | null = null;
+    do {
+      const r: any = await lq(key, `query($k: String!, $label: String!, $after: String) { issues(first: 25, after: $after, includeArchived: false,
+          filter: { team: { key: { eq: $k } }, labels: { name: { eq: $label } } }) {
+          nodes { id identifier title description priority sortOrder state { id } project { id } assignee { id } labels(first: 20) { nodes { id } }
+            relations(first: 20) { nodes { id type relatedIssue { id } } } attachments(first: 10) { nodes { url } } }
+          pageInfo { hasNextPage endCursor } } }`, { k: teamKey, label: LABEL, after });
+      existing.push(...r.issues.nodes);
+      after = r.issues.pageInfo.hasNextPage ? r.issues.pageInfo.endCursor : null;
+    } while (after);
+  }
+  const taskOf = (i: any) => (i.description ?? '').match(FOOTER_RE)?.[1] ?? i.title.match(new RegExp(`^(${TASK_ID}) · `))?.[1];
+  const byTask = new Map<string, any>();
+  for (const i of existing) { const id = taskOf(i); if (id && !byTask.has(id)) byTask.set(id, i); }
+
+  // People: owner or PR author → Linear user, through linear.users (login → email or name), else a name match.
+  const users: any[] = td.users.nodes.filter((u: any) => u.active);
+  const userFor = (login: string | null | undefined): string | null => {
+    if (!login) return null;
+    const want = ((CFG.linear.users as Record<string, string>)[login] ?? login).toLowerCase();
+    return users.find((u: any) => [u.email, u.displayName, u.name].some((x: string) => x?.toLowerCase() === want))?.id ?? null;
+  };
+
+  // Board order: in flight, then ready in the order `next` gives, then waiting by wave, then the rest.
+  const crit = new Set(criticalPath(ctx));
+  const wv = waves(ctx.tasks);
+  const { ready, inFlight } = rank(ctx);
+  const order = [...inFlight, ...ready.map(r => r.id),
+    ...[...ctx.states].filter(([, s]) => s.phase === 'waiting').map(([id]) => id).sort((a, b) => (wv.get(a)! - wv.get(b)!) || (ctx.chain.get(b)! - ctx.chain.get(a)!)),
+    ...[...ctx.states].filter(([, s]) => s.phase === 'done' || s.phase === 'dropped').map(([id]) => id)];
+
+  const issueId = new Map<string, string>();
+  await pool([...ctx.tasks.values()], 4, async t => {
+    const s = ctx.states.get(t.id)!;
+    const title = `${t.id} · ${t.title}`;
+    const body = linearIssueBody(ctx, t, repo);
+    const h = hash(title + body);
+    const description = body + footer(t.id, h);
+    const labels = [LABEL, 'kind:' + t.kind, 'area:' + t.area, ...s.flags.map(f => flagLabel[f]), ...(t.placeholders.length ? ['placeholders'] : []), ...(crit.has(t.id) ? ['critical path'] : [])].map(n => labelId.get(n)!);
+    const want: any = {
+      stateId: stateId.get((CFG.linear.states as Record<string, string>)[s.phase]),
+      projectId: projectId.get(t.epic), priority: crit.has(t.id) ? 2 : 0, sortOrder: order.indexOf(t.id) * 100,
+    };
+    const assignee = userFor(s.work?.author ?? t.owner);
+    if (assignee) want.assigneeId = assignee;
+    const cur = byTask.get(t.id);
+    if (!cur) {
+      stats.created++;
+      if (dry) { say(`create ${title} → ${(CFG.linear.states as any)[s.phase]}`); return; }
+      const r = await lq(key, `mutation($i: IssueCreateInput!) { issueCreate(input: $i) { issue { id identifier } } }`, { i: { ...want, teamId: team.id, title, description, labelIds: labels } });
+      issueId.set(t.id, r.issueCreate.issue.id);
+      return;
+    }
+    issueId.set(t.id, cur.id);
+    const curLabels: string[] = cur.labels.nodes.map((l: any) => l.id);
+    const finalLabels = [...new Set([...curLabels.filter(l => !ownedIds.has(l)), ...labels])];
+    const patch: any = {};
+    if (cur.title !== title) patch.title = title;
+    if ((cur.description ?? '').match(FOOTER_RE)?.[2] !== h) patch.description = description;
+    if (cur.state?.id !== want.stateId) patch.stateId = want.stateId;
+    if (cur.project?.id !== want.projectId) patch.projectId = want.projectId;
+    if (cur.priority !== want.priority) patch.priority = want.priority;
+    if (Math.abs((cur.sortOrder ?? 0) - want.sortOrder) > 0.5) patch.sortOrder = want.sortOrder;
+    if (want.assigneeId && cur.assignee?.id !== want.assigneeId) patch.assigneeId = want.assigneeId;
+    if (finalLabels.length !== curLabels.length || finalLabels.some(l => !curLabels.includes(l))) patch.labelIds = finalLabels;
+    if (!Object.keys(patch).length) { stats.unchanged++; return; }
+    stats.updated++;
+    if (dry) { say(`update ${cur.identifier} ${t.id}: ${Object.keys(patch).join(', ')}`); return; }
+    await lq(key, `mutation($id: String!, $i: IssueUpdateInput!) { issueUpdate(id: $id, input: $i) { success } }`, { id: cur.id, i: patch });
+  });
+
+  // Managed issues whose task no longer exists go to Canceled.
+  const canceledState = stateId.get(CFG.linear.states.dropped)!;
+  for (const [id, i] of byTask) if (!ctx.tasks.has(id) && i.state?.id !== canceledState) {
+    stats.canceled++;
+    if (dry) say(`cancel ${i.identifier} (${id} is not in the repo)`);
+    else await lq(key, `mutation($id: String!, $i: IssueUpdateInput!) { issueUpdate(id: $id, input: $i) { success } }`, { id: i.id, i: { stateId: canceledState } });
+  }
+
+  // Relations: blocker "blocks" blocked, for every blocked_by edge except a merged contract.
+  const managed = new Set(issueId.values());
+  const wantRel = new Set<string>();
+  for (const t of ctx.tasks.values()) for (const b of t.blockedBy) {
+    const bt = ctx.tasks.get(b.id);
+    if (!bt || (b.contract && bt.contract === 'merged')) continue;
+    const from = issueId.get(b.id), to = issueId.get(t.id);
+    if (from && to) wantRel.add(`${from}>${to}`);
+  }
+  const haveRel = new Map<string, string>();
+  for (const i of existing) for (const r of i.relations.nodes) if (r.type === 'blocks' && managed.has(r.relatedIssue?.id)) haveRel.set(`${i.id}>${r.relatedIssue.id}`, r.id);
+  const addRel = [...wantRel].filter(k => !haveRel.has(k));
+  const delRel = [...haveRel].filter(([k]) => !wantRel.has(k));
+  stats.relAdded = dry ? [...ctx.tasks.values()].reduce((n, t) => n + t.blockedBy.length, 0) - haveRel.size : addRel.length;
+  stats.relRemoved = delRel.length;
+  if (!dry) {
+    await pool(addRel, 4, async k => { const [a, b] = k.split('>'); await lq(key, `mutation($i: IssueRelationCreateInput!) { issueRelationCreate(input: $i) { success } }`, { i: { issueId: a, relatedIssueId: b, type: 'blocks' } }); });
+    await pool(delRel, 4, async ([, id]) => { await lq(key, `mutation($id: String!) { issueRelationDelete(id: $id) { success } }`, { id }); });
+  }
+
+  // A link to the pull request in the issue's sidebar.
+  for (const t of ctx.tasks.values()) {
+    const pr = ctx.states.get(t.id)!.work?.pr;
+    const iid = issueId.get(t.id);
+    if (!pr || !iid || !repo) continue;
+    const url = `${repo}/pull/${pr}`;
+    if (byTask.get(t.id)?.attachments.nodes.some((a: any) => a.url === url)) continue;
+    stats.links++;
+    if (dry) say(`link PR #${pr} to ${t.id}`);
+    else await lq(key, `mutation($i: AttachmentCreateInput!) { attachmentCreate(input: $i) { success } }`, { i: { issueId: iid, url, title: `PR #${pr}`, subtitle: t.id } });
+  }
+
+  console.log(`${dry ? '[dry-run] ' : ''}Linear ${teamKey}: ${stats.created} created, ${stats.updated} updated, ${stats.unchanged} unchanged, ${stats.canceled} canceled · relations +${stats.relAdded} −${stats.relRemoved} · ${stats.projects} project(s) written · ${stats.labels} label(s) created · ${stats.links} PR link(s). Work in flight from ${ctx.workSource}.`);
+}
+
+// ---------- session start (a SessionStart hook prints this into the session) ----------
+
+function cmdSessionStart() {
+  if (!CFG.session_start.enabled) return;
+  if (!CFG.session_start.github) process.env.BOSUN_NO_GH = '1';
+  try {
+    const ctx = load(true);
+    check(ctx);
+    const errors = problems.filter(p => p.level === 'error').length;
+    const L: string[] = [`${CFG.project.name ? CFG.project.name + ' delivery' : 'Delivery'}: run work through the /bosun skill (${DELIVERY_REL}/README.md). The task files are the plan; \`${RUN}\` computes every state.`];
+    const branch = currentBranch();
+    const cur = taskOfBranch(branch);
+    if (cur && ctx.tasks.has(cur)) {
+      const t = ctx.tasks.get(cur)!; const s = ctx.states.get(cur)!; const p = planOf(t);
+      L.push(`This checkout is on ${branch}: ${t.id} · ${t.title} [${PHASE_LABEL[s.phase]}${s.flags.length ? ' ' + flagText(s) : ''}].`);
+      L.push(p.exists ? `Plan ${rel(p.file)}: ${p.steps.length} steps. Ledger, last entries:` : `No plan yet: ${needsPlan(t) ? 'write it before code (/bosun take step 5).' : 'none needed.'}`);
+      if (p.exists) L.push(...(p.ledger.slice(-3).map(l => '  ' + l)), ...(p.ledger.length ? [] : ['  (empty)']));
+      L.push(t.status === 'done' ? `${t.id} is marked done on this branch: get the PR reviewed and merged.` : `Resume with /bosun build ${t.id}, or finish with /bosun done ${t.id} on this branch before review.`);
+    }
+    const { ready, inFlight } = rank(ctx);
+    L.push(`In flight (local branches): ${inFlight.join(', ') || 'nothing'}. Ready: ${ready.length}${ready.length ? ' (best: ' + ready.slice(0, 3).map(r => r.id).join(', ') + ')' : ''}.`);
+    const top = holders(ctx).slice(0, 2);
+    if (top.length) L.push(`Holding the most work: ${top.map(([id, set]) => `${id} (${set.size})`).join(', ')}.`);
+    if (stageKeys().length) L.push(`Staged breakdown not applied yet: ${stageKeys().join(', ')} (bosun stage-list).`);
+    if (errors) L.push(`bosun check has ${errors} error(s): run it before changing the plan.`);
+    L.push('Iron laws: no code without an approved plan; no "done" without evidence for every AC; only decided decisions are a spec; never reuse an ID.');
+    console.log(L.join('\n'));
+  } catch (e: any) {
+    console.log(`bosun session-start failed (${e.message}). Run ${RUN} check.`);
+  }
+}
+
+// ---------- generate ----------
+
+function genBoard(ctx: Ctx): string {
+  const file = join(DELIVERY, 'BOARD.md');
+  const o: string[] = [GENERATED('generate'), '# Board', ''];
+  const count = (p: State['phase']) => [...ctx.states.values()].filter(s => s.phase === p).length;
+  o.push(`**${ctx.tasks.size} tasks** · ${PHASE_LABEL.ready} ${count('ready')} · ${PHASE_LABEL.progress} ${count('progress')} · ${PHASE_LABEL.review} ${count('review')} · ${PHASE_LABEL.waiting} ${count('waiting')} · ${PHASE_LABEL.done} ${count('done')}`);
+  o.push('');
+  o.push(`Legend: ⛔ blocked by a task · ⚖️ waits on a decision · ❓ needs clarification · ♻️ a decision it relies on changed · 🧩 builds with placeholders. Work in flight comes from ${ctx.workSource}.`);
+  o.push('');
+  const { ready, inFlight } = rank(ctx);
+  o.push('## In flight', '');
+  if (!inFlight.length) o.push('Nothing in progress.', '');
+  else { o.push('| Task | Title | State | Branch / PR |', '|---|---|---|---|'); for (const id of inFlight) { const s = ctx.states.get(id)!; o.push(`| ${link(DELIVERY, ctx.tasks.get(id)!.file, id)} | ${esc(ctx.tasks.get(id)!.title)} | ${PHASE_LABEL[s.phase]} | ${s.work?.pr ? '#' + s.work.pr : s.work?.branch ?? ''}${who(s)} |`); } o.push(''); }
+  o.push('## Ready, in the order `next` suggests', '');
+  if (!ready.length) o.push('Nothing is ready.', '');
+  else { o.push('| # | Task | Title | Area | Why now |', '|---|---|---|---|---|'); ready.forEach((r, i) => { const t = ctx.tasks.get(r.id)!; o.push(`| ${i + 1} | ${link(DELIVERY, t.file, r.id)} | ${esc(t.title)} | ${t.area} | ${esc(r.reasons.join(' · '))}${t.placeholders.length ? ' · 🧩 ' + t.placeholders.join(', ') : ''} |`); }); o.push(''); }
+  o.push('## By epic', '');
+  for (const e of ctx.epics.values()) {
+    const ts = [...ctx.tasks.values()].filter(t => t.epic === e.id);
+    const done = ts.filter(t => t.status === 'done').length;
+    const marks = [e.discussed ? 'discussed' : null, e.verified ? `verified ${e.verified}` : null].filter(Boolean).join(', ');
+    o.push(`### ${link(DELIVERY, e.file, `${e.id} · ${e.title}`)} — ${done}/${ts.length} done${marks ? ' · ' + marks : ''}`, '');
+    if (!ts.length) { o.push(`_Not broken down yet: run \`/bosun ${e.discussed ? 'breakdown' : 'discuss'} ${e.id}\`._`, ''); continue; }
+    o.push('| Task | Title | Kind | Area | State | Waiting on |', '|---|---|---|---|---|---|');
+    for (const t of ts) { const s = ctx.states.get(t.id)!; o.push(`| ${link(DELIVERY, t.file, t.id)} | ${esc(t.title)} | ${t.kind} | ${t.area} | ${PHASE_LABEL[s.phase]} | ${esc(flagText(s))}${t.placeholders.length ? ' 🧩 ' + t.placeholders.join(', ') : ''} |`); }
+    o.push('');
+  }
+  writeFileSync(file, o.join('\n'));
+  return file;
+}
+
+function genRoadmap(ctx: Ctx): string {
+  const file = join(DELIVERY, 'ROADMAP.md');
+  const wv = waves(ctx.tasks);
+  const o: string[] = [GENERATED('generate'), '# Roadmap', ''];
+  o.push('Waves are levels of the dependency graph of open tasks. Tasks in one wave do not depend on each other, so they can run at the same time. Wave 0 has no open task blockers (it may still wait on decisions). Done and dropped tasks are left out.', '');
+  const openIds = [...ctx.tasks.values()].filter(open).map(t => t.id);
+  const path = criticalPath(ctx);
+  o.push(`## Critical path (${path.length} tasks)`, '');
+  o.push(path.length ? path.map(id => link(DELIVERY, ctx.tasks.get(id)!.file, id)).join(' → ') : '—', '');
+  const maxW = Math.max(-1, ...openIds.map(id => wv.get(id) ?? 0));
+  o.push('## Waves', '');
+  o.push('| Wave | Tasks |', '|---|---|');
+  for (let w = 0; w <= maxW; w++) {
+    const ids = openIds.filter(id => wv.get(id) === w).sort();
+    o.push(`| ${w} | ${ids.map(id => `${link(DELIVERY, ctx.tasks.get(id)!.file, id)}${path.includes(id) ? '★' : ''}`).join(' ')} |`);
+  }
+  o.push('', '★ on the critical path.', '');
+  o.push('## Epics by wave', '');
+  o.push('| Epic | Open tasks | Waves | Waits on epics |', '|---|---|---|---|');
+  for (const e of ctx.epics.values()) {
+    const ids = openIds.filter(id => ctx.tasks.get(id)!.epic === e.id);
+    const ws = ids.map(id => wv.get(id)!);
+    o.push(`| ${link(DELIVERY, e.file, e.id + ' · ' + e.title)} | ${ids.length} | ${ws.length ? Math.min(...ws) + '–' + Math.max(...ws) : '—'} | ${e.dependsOn.join(', ') || '—'} |`);
+  }
+  o.push('', '## Task graph', '', '```mermaid', 'flowchart LR');
+  for (const id of openIds) {
+    const t = ctx.tasks.get(id)!; const s = ctx.states.get(id)!;
+    const cls = s.phase === 'ready' ? ':::ready' : s.phase === 'progress' || s.phase === 'review' ? ':::doing' : s.decisionsOpen.length ? ':::decision' : '';
+    o.push(`  ${id.replace('-', '_')}["${id}<br/>${t.title.replace(/"/g, "'")}"]${cls}`);
+  }
+  for (const id of openIds) for (const b of ctx.tasks.get(id)!.blockedBy) if (ctx.tasks.get(b.id) && open(ctx.tasks.get(b.id)!)) o.push(`  ${b.id.replace('-', '_')} ${b.contract ? '-. contract .->' : '-->'} ${id.replace('-', '_')}`);
+  o.push('  classDef ready fill:#d1f2d1,stroke:#2e7d32', '  classDef doing fill:#d6e4ff,stroke:#1e40af', '  classDef decision fill:#fde8c8,stroke:#b45309', '```', '');
+  writeFileSync(file, o.join('\n'));
+  return file;
+}
+
+function genCoverage(ctx: Ctx): string {
+  const file = join(DELIVERY, 'COVERAGE.md');
+  const cov = coverage(ctx);
+  const total = cov.size; const covered = [...cov.values()].filter(v => v.length).length;
+  const o: string[] = [GENERATED('generate'), `# Coverage of the ${REQ}`, ''];
+  o.push(`**${covered} of ${total}** criteria are traced by at least one task AC. A criterion with no AC is a gap in the plan.`, '');
+  o.push('| Group | Criteria | Covered | Epic |', '|---|---|---|---|');
+  const cards = new Map<string, Criterion[]>();
+  for (const c of ctx.criteria.values()) { if (!cards.has(c.group)) cards.set(c.group, []); cards.get(c.group)!.push(c); }
+  const epicOf = (card: string) => [...ctx.epics.values()].filter(e => e.groups.includes(card)).map(e => e.id).join(', ') || '**none**';
+  for (const [card, cs] of cards) {
+    const n = cs.filter(c => cov.get(c.id)!.length).length;
+    o.push(`| ${card} ${esc(cs[0].groupTitle)} | ${cs.length} | ${n === cs.length ? '✅' : n ? '🟡' : '⬜'} ${n}/${cs.length} | ${epicOf(card)} |`);
+  }
+  o.push('');
+  for (const [card, cs] of cards) {
+    o.push(`## Group ${card} · ${cs[0].groupTitle}`, '');
+    o.push('| Criterion | Text | Covered by |', '|---|---|---|');
+    for (const c of cs) o.push(`| ${c.id} | ${esc(c.text)} | ${cov.get(c.id)!.join(', ') || '⬜ gap'} |`);
+    o.push('');
+  }
+  writeFileSync(file, o.join('\n'));
+  return file;
+}
+
+function genDecisionIndex(ctx: Ctx): string {
+  const file = join(DECISIONS_DIR, 'README.md');
+  const o: string[] = [GENERATED('generate'), '# Decisions', ''];
+  o.push(`One file per decision, in a folder per kind (${Object.keys(CFG.decisions.kinds).join(', ')}). The process is in ${link(DECISIONS_DIR, join(DELIVERY, 'README.md'), 'the delivery README')}.`, '');
+  const holds = new Map<string, number>();
+  for (const t of ctx.tasks.values()) for (const d of [...t.waitsOn, ...t.placeholders]) holds.set(d, (holds.get(d) ?? 0) + 1);
+  for (const status of DECISION_STATUS) {
+    const ds = [...ctx.decisions.values()].filter(d => d.status === status);
+    if (!ds.length) continue;
+    o.push(`## ${status[0].toUpperCase() + status.slice(1)} (${ds.length})`, '');
+    o.push('| ID | Title | Kind | Part of | Date | Tasks waiting or with placeholders |', '|---|---|---|---|---|---|');
+    for (const d of ds.sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }))) o.push(`| ${link(DECISIONS_DIR, d.file, d.id)} | ${esc(d.title)} | ${d.kind} | ${d.parent ?? ''} | ${d.date ?? ''} | ${holds.get(d.id) ?? 0} |`);
+    o.push('');
+  }
+  writeFileSync(file, o.join('\n'));
+  return file;
+}
+
+// ---------- main ----------
+
+// ---------- init: set bosun up in a project ----------
+
+const IGNORE_MARK = '# bosun: generated summaries and working files (local only)';
+const CLAUDE_MARK = '<!-- bosun -->';
+const HOOK_COMMAND = 'node "$CLAUDE_PROJECT_DIR/tools/bosun/bosun.ts" session-start';
+
+function cmdInit(): number {
+  const pkg = join(dirname(SCRIPT), '..');
+  if (!existsSync(join(pkg, 'templates', 'config.json')) || !existsSync(join(pkg, 'skill', 'SKILL.md'))) {
+    console.error('init needs the bosun repository (templates/, skill/, agents/ next to src/). Run: node <bosun repository>/src/bosun.ts init');
+    return 1;
+  }
+  const update = args.includes('--update');
+  const say = (what: string, dest: string) => console.log(`${what.padEnd(8)} ${dest}`);
+  const put = (dest: string, text: string, overwrite = false): boolean => {
+    const f = join(ROOT, dest);
+    const had = existsSync(f);
+    if (had && !overwrite) { say('kept', dest); return false; }
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, text);
+    say(had ? 'updated' : 'created', dest);
+    return true;
+  };
+
+  // 1. Config: the template, with the project name and the base branch filled in.
+  const tpl = JSON.parse(stripJsonComments(readFileSync(join(pkg, 'templates', 'config.json'), 'utf8')));
+  tpl.project.name = optVal('--name') ?? basename(ROOT);
+  const head = git(['symbolic-ref', '--short', 'HEAD'])?.trim();
+  tpl.git.base = optVal('--base') ?? head ?? tpl.git.base;
+  put('.bosun/config.json', JSON.stringify(tpl, null, 2) + '\n');
+  const cfg = loadConfig();   // an existing config keeps its own paths
+  const delivery = cleanPath(cfg.paths.delivery), decisions = cleanPath(cfg.paths.decisions);
+  // The texts are written for the default folders: point them at this project's.
+  const render = (text: string) => text
+    .split('docs/delivery').join(delivery).split('docs/decisions').join(decisions)
+    .split('docs/architecture').join(cleanPath(cfg.paths.architecture))
+    .split('__BASE__').join(cfg.git.base).split('__TASK_BRANCHES__').join(cfg.git.branch_prefix);
+  const copy = (src: string, dest: string, overwrite = false) => put(dest, render(readFileSync(join(pkg, src), 'utf8')), overwrite);
+
+  // 2. The script, the skill and the agent roles.
+  copy('src/bosun.ts', 'tools/bosun/bosun.ts', update);
+  copy('skill/SKILL.md', '.claude/skills/bosun/SKILL.md', update);
+  for (const n of readdirSync(join(pkg, 'skill', 'references')).sort()) copy(`skill/references/${n}`, `.claude/skills/bosun/references/${n}`, update);
+  for (const n of readdirSync(join(pkg, 'agents')).sort()) copy(`agents/${n}`, `.claude/agents/${n}`, update);
+
+  // 3. The delivery and decision folders, with their templates and the process README.
+  copy('templates/docs/README.md', `${delivery}/README.md`);
+  for (const n of ['task', 'epic', 'plan', 'decision', 'question']) copy(`templates/docs/${n}.md`, `${delivery}/_templates/${n}.md`);
+  for (const d of [`${delivery}/epics`, `${delivery}/questions`, ...Object.keys(cfg.decisions.kinds).map(k => `${decisions}/${k}`)]) {
+    if (existsSync(join(ROOT, d))) { say('kept', d + '/'); continue; }
+    mkdirSync(join(ROOT, d), { recursive: true });
+    writeFileSync(join(ROOT, d, '.gitkeep'), '');
+    say('created', d + '/');
+  }
+
+  // 4. .gitignore: what bosun writes locally.
+  const ignoreFile = join(ROOT, '.gitignore');
+  const ignore = existsSync(ignoreFile) ? readFileSync(ignoreFile, 'utf8') : '';
+  if (ignore.includes(IGNORE_MARK)) say('kept', '.gitignore');
+  else {
+    const block = [IGNORE_MARK, `${delivery}/BOARD.md`, `${delivery}/ROADMAP.md`, `${delivery}/COVERAGE.md`, `${decisions}/README.md`, '.bosun/work/', '.bosun/staging/', ''].join('\n');
+    writeFileSync(ignoreFile, ignore + (ignore && !ignore.endsWith('\n') ? '\n' : '') + (ignore ? '\n' : '') + block);
+    say(ignore ? 'updated' : 'created', '.gitignore');
+  }
+
+  // 5. The SessionStart hook, so each Claude Code session starts with the state of the work.
+  const settingsFile = join(ROOT, '.claude', 'settings.json');
+  let settings: any = {};
+  let readable = true;
+  if (existsSync(settingsFile)) { try { settings = JSON.parse(readFileSync(settingsFile, 'utf8')); } catch { readable = false; } }
+  if (!readable) console.log(`skipped  .claude/settings.json (not valid JSON): add the SessionStart hook by hand: ${HOOK_COMMAND}`);
+  else if (JSON.stringify(settings.hooks?.SessionStart ?? []).includes('bosun.ts')) say('kept', '.claude/settings.json');
+  else {
+    const had = existsSync(settingsFile);
+    settings.hooks ??= {};
+    settings.hooks.SessionStart ??= [];
+    settings.hooks.SessionStart.push({ matcher: 'startup|resume|clear|compact', hooks: [{ type: 'command', command: HOOK_COMMAND, timeout: 20 }] });
+    mkdirSync(dirname(settingsFile), { recursive: true });
+    writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + '\n');
+    say(had ? 'updated' : 'created', '.claude/settings.json');
+  }
+
+  // 6. CLAUDE.md: the rules every session reads.
+  const claudeFile = join(ROOT, 'CLAUDE.md');
+  const claude = existsSync(claudeFile) ? readFileSync(claudeFile, 'utf8') : '';
+  if (claude.includes(CLAUDE_MARK)) say('kept', 'CLAUDE.md');
+  else {
+    const snippet = render(readFileSync(join(pkg, 'templates', 'CLAUDE.snippet.md'), 'utf8'));
+    writeFileSync(claudeFile, (claude ? claude.replace(/\s*$/, '\n\n') : `# ${cfg.project.name || basename(ROOT)}\n\n`) + snippet);
+    say(claude ? 'updated' : 'created', 'CLAUDE.md');
+  }
+
+  // 7. The Linear mirror, only when asked for.
+  if (args.includes('--linear')) copy('templates/github/linear-sync.yml', '.github/workflows/linear-sync.yml');
+
+  console.log(`
+bosun is set up in ${ROOT}.
+Next:
+  1. Read .bosun/config.json: modules, decision kinds, the ${cfg.requirements.name} criteria file, language rules, models.
+  2. node tools/bosun/bosun.ts check
+  3. In Claude Code: /bosun discover (find the epics), then /bosun discuss and /bosun breakdown.`);
+  return 0;
+}
+
+function printProblems(): number {
+  const errors = problems.filter(p => p.level === 'error');
+  const warns = problems.filter(p => p.level === 'warn');
+  const byWhere = new Map<string, Problem[]>();
+  for (const p of problems) { if (!byWhere.has(p.where)) byWhere.set(p.where, []); byWhere.get(p.where)!.push(p); }
+  for (const [where, ps] of byWhere) { console.log(where); for (const p of ps) console.log(`  ${p.level === 'error' ? '✖' : '⚠'} ${p.msg}`); }
+  console.log(`\n${errors.length} error(s), ${warns.length} warning(s)`);
+  return errors.length ? 1 : 0;
+}
+
+function mustTask(ctx: Ctx, id: string | undefined): Task {
+  const t = id ? ctx.tasks.get(id) : undefined;
+  if (!t) { console.error(id ? `unknown task ${id}` : 'name a task, for example ABC-07'); process.exit(1); }
+  return t;
+}
+
+// --staging [KEY]: read staged breakdown files on top of the repo.
+if (args.includes('--staging')) {
+  const k = optVal('--staging');
+  STAGES = k && !k.startsWith('-') ? [k] : stageKeys();
+}
+
+switch (cmd) {
+  case 'check': {
+    const ctx = load(false);
+    check(ctx);
+    const cov = coverage(ctx);
+    const gaps = [...cov.values()].filter(v => !v.length).length;
+    if (args.includes('--coverage') && gaps) warn('coverage', `${gaps} of ${cov.size} ${REQ} criteria have no AC (see COVERAGE.md)`);
+    if (!STAGES.length && stageKeys().length) console.log(`(staged, not checked: ${stageKeys().join(', ')}. Use --staging to include them.)\n`);
+    process.exit(printProblems());
+  }
+  case 'next': { const ctx = load(); cmdNext(ctx, positional[0]); break; }
+  case 'show': { const ctx = load(); cmdShow(ctx, mustTask(ctx, positional[0]).id); break; }
+  case 'affected': { const ctx = load(false); cmdAffected(ctx, positional[0]); break; }
+  case 'epic': { const ctx = load(); cmdEpic(ctx, positional[0]); break; }
+  case 'gate': { const ctx = load(); process.exit(cmdGate(ctx, positional[0], positional[1])); }
+  case 'conflicts': { const ctx = load(); cmdConflicts(ctx, positional[0]); break; }
+  case 'brief': {
+    const ctx = load();
+    const id = positional[0];
+    if (id && ctx.epics.has(id)) console.log('wrote', rel(writeWork(id, 'brief.md', briefEpic(ctx, ctx.epics.get(id)!))));
+    else { const t = mustTask(ctx, id); console.log('wrote', rel(writeWork(t.id, 'brief.md', briefTask(ctx, t)))); }
+    break;
+  }
+  case 'review-pack': { const ctx = load(); const t = mustTask(ctx, positional[0]); console.log('wrote', rel(writeWork(t.id, 'review-pack.md', cmdReviewPack(ctx, t)))); break; }
+  case 'pr-body': { const ctx = load(false); cmdPrBody(ctx, mustTask(ctx, positional[0])); break; }
+  case 'ledger': { const ctx = load(false); cmdLedger(ctx, mustTask(ctx, positional[0]), args); break; }
+  case 'standup': { const ctx = load(); cmdStandup(ctx, optVal('--since') ?? CFG.standup.since); break; }
+  case 'next-id': { if (!positional[0]) { console.error(`usage: next-id <PREFIX|EPIC|${Q_PREFIX}|${NEW_DEC}> [n]`); process.exit(1); } console.log(nextIds(positional[0], Number(positional[1] ?? 1)).join('\n')); break; }
+  case 'reserve': { if (!positional[0]) { console.error(`usage: reserve <PREFIX|EPIC|${Q_PREFIX}|${NEW_DEC}> [n] --for <KEY>`); process.exit(1); } cmdReserve(positional[0], Number(positional[1] ?? 1), optVal('--for') ?? 'manual'); break; }
+  case 'stage-list': cmdStageList(); break;
+  case 'stage-apply': { if (!positional[0]) { console.error('usage: stage-apply <KEY|all> [--force]'); process.exit(1); } process.exit(cmdStageApply(positional[0], args.includes('--force'))); }
+  case 'sync': {
+    if (positional[0] !== 'linear') { console.error('usage: sync linear [--dry-run]'); process.exit(1); }
+    const dry = args.includes('--dry-run');
+    const guarded = !process.env.GITHUB_ACTIONS && !dry;
+    const problem = guarded ? localSyncProblem() : null;
+    if (problem) refuseLocalSync(problem);
+    const ctx = load();
+    if (guarded && ctx.workSource !== WORK_FROM_PULL_REQUESTS) refuseLocalSync('gh could not list the pull requests: log in with gh auth login, and leave BOSUN_NO_GH unset');
+    try { await cmdSyncLinear(ctx, dry); } catch (e: any) { console.error(e.message); process.exit(1); }
+    break;
+  }
+  case 'session-start': cmdSessionStart(); break;
+  case 'init': process.exit(cmdInit());
+  case 'config': {
+    const key = positional[0];
+    const v = key ? key.split('.').reduce((o: any, k) => o?.[k], CFG) : CFG;
+    console.log(typeof v === 'string' ? v : JSON.stringify(v, null, 2));
+    break;
+  }
+  case 'generate': {
+    const ctx = load();
+    const files = [genBoard(ctx), genRoadmap(ctx), genCoverage(ctx), genDecisionIndex(ctx)];
+    for (const f of files) console.log('wrote', rel(f));
+    break;
+  }
+  case 'json': { const ctx = load(); console.log(JSON.stringify(Object.fromEntries([...ctx.states].map(([id, s]) => [id, { ...s, chain: ctx.chain.get(id) }])), null, 2)); break; }
+  default:
+    if (cmd && !NO_PROJECT) console.error(`unknown command "${cmd}"\n`);
+    console.log(`bosun — delivery planning helper
+
+Setup
+  init [--name NAME] [--base BRANCH] [--linear] [--update]
+                              set bosun up in the current folder: config, script, skill, agent roles, templates,
+                              hook and .gitignore lines. Run it from the bosun repository's own src/bosun.ts.
+                              Existing files are kept; --update overwrites the script, the skill and the roles.
+
+Plan
+  check [--coverage] [--staging [KEY]]  validate tasks, decisions, questions, links, AC, gates and the graph (exit 1 on errors)
+  epic [EPIC]                 all epics with breakdown waves, or one epic: tasks, exit criteria, criteria gaps, verification
+  affected <DECISION>         tasks that wait on, use, or share modules with a decision
+  generate                    write BOARD.md, ROADMAP.md, COVERAGE.md and the decisions index (local only)
+
+Parallel breakdown
+  next-id <PREFIX|EPIC|${Q_PREFIX}|${NEW_DEC}> [n]        next free IDs (repo + staging + reservations)
+  reserve <PREFIX|EPIC|${Q_PREFIX}|${NEW_DEC}> [n] --for KEY   reserve IDs for a planner agent (locked, safe in parallel)
+  stage-list                  what planner agents staged in .bosun/staging/
+  stage-apply <KEY|all> [--force]        move a staged set into the repo (refuses on check errors)
+
+Work
+  next [area]                 ready tasks ranked by the graph, what is one step away, what holds the most work
+  show <TASK>                 state, decisions to apply (must / in scope / general), contracts, plan, criteria
+  gate <breakdown|take|plan|done> <ID>   the hard gate before each step (exit 1 on fail)
+  brief <TASK|EPIC>           write .bosun/work/<ID>/brief.md for an implementer or planner agent
+  review-pack <TASK>          write .bosun/work/<ID>/review-pack.md for the reviewer agent
+  pr-body <TASK>              pull request body
+  ledger <TASK> [--add TEXT | --ruling TEXT [--architectural] | --promote Rn --to DECISION]
+  conflicts [TASK]            files and modules shared with work in flight (plans, branch diffs, PRs)
+  standup [--since 24h]       done, in flight, ready, plan changes and what needs attention
+  sync linear [--dry-run]     mirror epics and tasks to Linear (key in LINEAR_API_KEY or .env; settings in config linear)
+  session-start               short context for the SessionStart hook
+  config [key]                the merged .bosun/config.json
+  json                        computed states as JSON
+
+Set BOSUN_NO_GH=1 to skip reading pull requests from GitHub.`);
+    if (cmd && !NO_PROJECT) process.exit(1);
+}
