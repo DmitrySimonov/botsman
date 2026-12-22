@@ -5,8 +5,8 @@ prefix: XXX
 criteria_groups: []
 modules: []
 depends_on: []
-discussed: null        # date the gray areas were settled (/bosun discuss); breakdown needs it
-verified: null         # date VERIFICATION.md passed (/bosun verify)
+discussed: null        # date the gray areas were settled (/botsman discuss); breakdown needs it
+verified: null         # date VERIFICATION.md passed (/botsman verify)
 ---
 
 # E00 · Epic title

@@ -1,18 +1,21 @@
-// bosun settings. A key you remove falls back to its default; `bosun config` prints the merged result.
+// botsman settings. A key you remove falls back to its default; `botsman config` prints the merged result.
 // Lines that start with // are comments. Patterns are regular expressions without capturing groups.
 {
+  "version": 1,
   "project": { "name": "My project" },
   "paths": {
     "delivery": "docs/delivery",
     "decisions": "docs/decisions",
     "architecture": "docs/architecture",
-    "criteria": "docs/delivery/sources/criteria.tsv"
+    "criteria": "docs/delivery/sources/criteria.tsv",
+    "requirements": "docs/delivery/sources/requirements.md"
   },
   "git": { "base": "main", "remote": "origin", "branch_prefix": "task/" },
   "ids": {
     "task": "[A-Z]+-\\d+",
     "question_prefix": "Q",
-    "decision_epic": ""
+    "decision_epic": "",
+    "backlog_epic": ""
   },
   "decisions": {
     "kinds": {
@@ -44,7 +47,9 @@
   },
   "plan_kinds": ["code", "infra", "test", "ops"],
   "breakdown": { "parallel": 3 },
-  "build": { "review_rounds": 3, "fix_attempts": 2 },
+  "build": { "review_rounds": 3, "fix_attempts": 2, "min_reviews": 2, "mode": "pod" },
+  "small": { "plan": false, "min_reviews": 1, "max_ac": 3 },
+  "claims": { "stale_days": 7 },
   "models": {
     "orchestrator": "inherit",
     "planner": "inherit",
@@ -56,12 +61,14 @@
     "fallback": "",
     "effort": ""
   },
+  "verify": { "test_command": "", "timeout_s": 600 },
+  "github": { "issues": false, "label": "botsman", "epic_prefix": "epic:", "state_prefix": "state:" },
   "session_start": { "enabled": true, "github": false },
   "standup": { "since": "24h" },
   "linear": {
     "team": "",
     "repo_url": "",
-    "label": "bosun",
+    "label": "botsman",
     "states": { "waiting": "Backlog", "ready": "Todo", "progress": "In Progress", "review": "In Review", "done": "Done", "dropped": "Canceled" },
     "users": {}
   }

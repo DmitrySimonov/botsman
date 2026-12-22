@@ -1,6 +1,6 @@
-# Mirrors the delivery plan to Linear (repo → Linear, one way): `node tools/bosun/bosun.ts sync linear`.
-# Needs the repository secret LINEAR_API_KEY; without it the job is skipped. Settings: .bosun/config.json, "linear".
-# Written by `bosun init --linear`: the base branch and the task-branch prefix below come from the config at that time.
+# Mirrors the delivery plan to Linear (repo → Linear, one way): `node tools/botsman/botsman.mts sync linear`.
+# Needs the repository secret LINEAR_API_KEY; without it the job is skipped. Settings: .botsman/config.json, "linear".
+# Written by `botsman init --linear`: the base branch and the task-branch prefix below come from the config at that time.
 # There is no schedule: the board catches up on the next event that can move a card, or on a run by hand.
 name: Linear sync
 
@@ -50,4 +50,4 @@ jobs:
           node-version: 22
       - name: Sync to Linear
         if: env.LINEAR_API_KEY != ''
-        run: node tools/bosun/bosun.ts sync linear
+        run: node tools/botsman/botsman.mts sync linear

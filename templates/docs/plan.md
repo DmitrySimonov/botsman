@@ -1,13 +1,13 @@
 ---
 task: XXX-00
-files: []               # every file this plan creates or changes; a path ending in / covers a folder. `bosun conflicts` reads it.
+files: []               # every file this plan creates or changes; a path ending in / covers a folder. `botsman conflicts` reads it.
 ---
 
 # Plan · XXX-00 · Short imperative title
 
 **Goal:** one sentence: what exists when the plan is done.
 **Approach:** two or three sentences: how, and which existing code it builds on.
-**Brief:** `node tools/bosun/bosun.ts brief XXX-00` writes everything this plan relies on to `.bosun/work/XXX-00/brief.md`.
+**Brief:** `node tools/botsman/botsman.mts brief XXX-00` writes everything this plan relies on to `.botsman/work/XXX-00/brief.md`.
 
 ## Steps
 
@@ -26,4 +26,4 @@ Each step is one commit, a few minutes of work. The heading names the AC it prov
 - What could make a step not fit the code, and what to do then.
 
 ## Ledger
-Written during the build with `bosun ledger XXX-00 --add …` and `--ruling …`. A ruling is a judgment call the plan did not settle; an architectural one becomes a decision before done.
+Written during the build with `botsman ledger XXX-00 --add …` and `--ruling …`. A ruling is a judgment call the plan did not settle; an architectural one becomes a decision before done.

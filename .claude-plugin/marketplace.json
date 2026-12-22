@@ -1,0 +1,11 @@
+{
+  "name": "botsman",
+  "owner": { "name": "Dmitry Simonov" },
+  "plugins": [
+    {
+      "name": "botsman",
+      "source": "./",
+      "description": "Sets up and updates botsman in a project: a plan-ahead backlog for teams using Claude Code."
+    }
+  ]
+}

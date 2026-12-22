@@ -1,11 +1,11 @@
-# /bosun discuss <EPIC>
+# /botsman discuss <EPIC>
 
-Settle an epic's gray areas with the person before anyone breaks it down. A gray area is a point where two careful planners, reading the same documents, would cut different tasks or write different AC. Breakdown is blocked until this is done (`bosun gate breakdown`).
+Settle an epic's gray areas with the person before anyone breaks it down. A gray area is a point where two careful planners, reading the same documents, would cut different tasks or write different AC. Breakdown is blocked until this is done (`botsman gate breakdown`).
 
 ## Read
 
-- `bosun epic <EPIC>`: tasks, exit criteria, requirement criteria of its groups, open decisions in its modules.
-- `bosun brief <EPIC>`, then `.bosun/work/<EPIC>/brief.md`: the epic, every requirement criterion it must trace, the decisions in its modules, and the tasks in the epics it depends on.
+- `botsman epic <EPIC>`: tasks, exit criteria, requirement criteria of its groups, open decisions in its modules.
+- `botsman brief <EPIC>`, then `.botsman/work/<EPIC>/brief.md`: the epic, every requirement criterion it must trace, the decisions in its modules, and the tasks in the epics it depends on.
 - The requirement groups themselves and the architecture sections for its modules.
 
 ## Find the gray areas
@@ -20,10 +20,10 @@ Look for these, in this order. Skip anything a decided decision or the architect
 
 ## Ask
 
-- Ask in batches of at most four, each with the options and your recommendation first. Use the AskUserQuestion tool when it is available.
+- Ask in batches of at most four, each with the options and your recommendation first. Use the agent's question tool when it has one; otherwise ask in plain text, numbered.
 - A question that belongs to someone else (a decision kind with `answered_by`, or a rule in CLAUDE.md) is theirs. Record the developer's answer as **proposed** and say whom it waits on, unless the developer says that person already answered.
-- A choice between real options that other epics will also feel is a decision: run `/bosun decide` for it (or note it to run after this step).
-- A missing fact is a question: `/bosun ask`.
+- A choice between real options that other epics will also feel is a decision: run `/botsman decide` for it (or note it to run after this step).
+- A missing fact is a question: `/botsman ask`.
 - Stop when the remaining doubts would not change the task cut or any AC.
 
 ## Write
@@ -39,8 +39,8 @@ Look for these, in this order. Skip anything a decided decision or the architect
 
    Each entry: the question, the answer, who answered, the date. Link a decision or question when the answer became one.
 3. Set `discussed: <today>` in the EPIC.md frontmatter. Update **Scope**, **Out of scope** and **Exit criteria** if the answers changed them.
-4. Run `bosun check` and `bosun gate breakdown <EPIC>`.
+4. Run `botsman check` and `botsman gate breakdown <EPIC>`.
 
 ## Several epics
 
-`/bosun breakdown --wave` discusses every epic of the next wave first, one after another, then plans them in parallel. Discuss each one fully. Do not batch gray areas from different epics into one question.
+`/botsman breakdown --wave` discusses every epic of the next wave first, one after another, then plans them in parallel. Discuss each one fully. Do not batch gray areas from different epics into one question.

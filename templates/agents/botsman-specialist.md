@@ -1,6 +1,6 @@
 ---
-name: bosun-specialist
-description: Resolve one cross-module question for a bosun delivery plan using the task, decisions and callers. Read-only. Returns evidence and test suggestions to the orchestrator.
+name: botsman-specialist
+description: Resolve one cross-module question for a botsman delivery plan using the task, decisions and callers. Read-only. Returns evidence and test suggestions to the orchestrator.
 tools: Read, Grep, Glob
 model: inherit
 color: blue

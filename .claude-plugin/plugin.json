@@ -1,0 +1,10 @@
+{
+  "name": "botsman",
+  "version": "0.2.0",
+  "description": "Sets up botsman in a project: a plan-ahead backlog for teams using Claude Code, with tasks and decisions as Markdown in the repo, computed states, gates and agent builds.",
+  "author": { "name": "Dmitry Simonov" },
+  "homepage": "https://github.com/DmitrySimonov/botsman",
+  "repository": "https://github.com/DmitrySimonov/botsman",
+  "license": "MIT",
+  "keywords": ["backlog", "planning", "tasks", "team", "delivery", "adr", "review"]
+}

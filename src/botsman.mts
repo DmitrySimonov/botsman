@@ -1,33 +1,39 @@
 #!/usr/bin/env node
-// bosun: the deterministic half of the `bosun` skill for Claude Code.
+// botsman: the deterministic half of the `botsman` skill for Claude Code.
 // Reads the delivery and decision folders of a project, builds the task graph, computes states,
 // checks the format, enforces the gates, ranks the next tasks, and writes the
 // briefs and summaries the skill and its agents read.
-// Everything project-specific comes from .bosun/config.json.
-// No dependencies: runs with `node <path>/bosun.ts <command>` on Node 22.18+.
+// Everything project-specific comes from .botsman/config.json.
+// No dependencies: runs with `node <path>/botsman.mts <command>` on Node 22.18+.
 
 import { readFileSync, writeFileSync, readdirSync, existsSync, statSync, mkdirSync, rmSync, cpSync } from 'node:fs';
 import { join, basename, relative, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 
 const [cmd, ...args] = process.argv.slice(2);
-const VALUE_FLAGS = /^--(since|for|add|ruling|promote|to|staging|name|base)$/;
+const VALUE_FLAGS = /^--(since|for|add|ruling|promote|to|staging|name|base|kind|area|size|touches|blocked-by|port|agent|prefix|depends-on|groups|modules)$/;
 const positional = args.filter((a, i) => !a.startsWith('-') && !(i > 0 && VALUE_FLAGS.test(args[i - 1])));
 const optVal = (flag: string) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
+// The version of the file formats and of the --json output. A project's config names the one it was written for.
+const FORMAT = 1;
+const VERSION = '0.2.0';   // the release of this script; test/ checks it against package.json
+const JSON_OUT = args.includes('--json');
+const emit = (command: string, data: object) => console.log(JSON.stringify({ schema: FORMAT, command, ...data }, null, 2));
 
 // ---------- paths ----------
 
 const SCRIPT = fileURLToPath(import.meta.url);
 
-// The project root is the nearest folder, from the working directory up, that holds .bosun/config.json.
-// A script copied into a project (tools/bosun/bosun.ts) also finds the project it lives in.
+// The project root is the nearest folder, from the working directory up, that holds .botsman/config.json.
+// A script copied into a project (tools/botsman/botsman.mts) also finds the project it lives in.
 function findRoot(starts: string[]): string | null {
   for (const start of starts) {
     let dir = start;
     for (;;) {
-      if (existsSync(join(dir, '.bosun', 'config.json'))) return dir;
+      if (existsSync(join(dir, '.botsman', 'config.json'))) return dir;
       const up = dirname(dir);
       if (up === dir) break;
       dir = up;
@@ -35,35 +41,38 @@ function findRoot(starts: string[]): string | null {
   }
   return null;
 }
-const NO_PROJECT = !cmd || cmd === 'help' || cmd === '--help' || cmd === '-h';
+const NO_PROJECT = !cmd || ['help', '--help', '-h', 'version', '--version', '-v'].includes(cmd);
 const FOUND = cmd === 'init' ? process.cwd() : findRoot([process.cwd(), join(dirname(SCRIPT), '..', '..')]);
 if (!FOUND && !NO_PROJECT) {
-  console.error('No .bosun/config.json here or in any folder above. Run `bosun init` in the project first.');
+  console.error('No .botsman/config.json here or in any folder above. Run `botsman init` in the project first.');
   process.exit(1);
 }
 const ROOT = FOUND ?? process.cwd();
-const DOT = join(ROOT, '.bosun');
+const DOT = join(ROOT, '.botsman');
 const CONFIG_FILE = join(DOT, 'config.json');
 const WORK_DIR = join(DOT, 'work');           // local: briefs and review packs
 const STAGING_DIR = join(DOT, 'staging');     // local: parallel breakdown output before it is applied
 
-// ---------- config (.bosun/config.json; a missing key means the default) ----------
+// ---------- config (.botsman/config.json; a missing key means the default) ----------
 
 interface DecisionKind { ids: string[]; answered_by?: string }
 
 const DEFAULT_CONFIG = {
+  version: FORMAT,             // the format this project's files follow; a newer one than the script knows is refused
   project: { name: '' },
   paths: {
     delivery: 'docs/delivery',                       // epics/, questions/, _templates/, README.md
     decisions: 'docs/decisions',                     // one subfolder per decision kind
     architecture: 'docs/architecture',               // the documents that task `refs` cite
     criteria: 'docs/delivery/sources/criteria.tsv',  // requirement criteria, optional
+    requirements: 'docs/delivery/sources/requirements.md',  // the document /botsman intake writes, optional
   },
   git: { base: 'main', remote: 'origin', branch_prefix: 'task/' },
   ids: {
     task: '[A-Z]+-\\d+',      // regex source of a task ID
     question_prefix: 'Q',     // Q-001
     decision_epic: '',        // the epic that holds decision and spike tasks, if the project has one
+    backlog_epic: '',         // the epic that holds one-off tasks (bugs, chores) added with `botsman add`; it needs no discussion
   },
   decisions: {
     // folder name under paths.decisions → the ID patterns of that kind (regex sources, no capturing groups)
@@ -92,17 +101,22 @@ const DEFAULT_CONFIG = {
   gates: { discuss: true, plan: true, evidence: true, decision_coverage: true, rulings: true, epic_verification: true },
   plan_kinds: ['code', 'infra', 'test', 'ops'],
   breakdown: { parallel: 3 },
-  build: { review_rounds: 3, fix_attempts: 2 },
+  build: { review_rounds: 3, fix_attempts: 2, min_reviews: 2, mode: 'pod' },   // mode: pod (an implementer agent) or inline (the main session implements)
+  // The short lane: a task with `size: small` skips the plan and needs fewer review rounds.
+  small: { plan: false, min_reviews: 1, max_ac: 3 },
+  claims: { stale_days: 7 },   // a claim with no commit and no PR activity for this many days is idle
   models: {
     orchestrator: 'inherit', planner: 'inherit', specialist: 'inherit', implementer: 'inherit',
     reviewer: 'inherit', second_reviewer: 'inherit', verifier: 'inherit', fallback: '', effort: '',
   },
+  verify: { test_command: '', timeout_s: 600 },   // how to run one test file again, with {file}: "npm test -- {file}"
+  github: { issues: false, label: 'botsman', epic_prefix: 'epic:', state_prefix: 'state:' },   // the GitHub Issues mirror
   session_start: { enabled: true, github: false },
   standup: { since: '24h' },
   linear: {
     team: '',
     repo_url: '',
-    label: 'bosun',
+    label: 'botsman',
     states: { waiting: 'Backlog', ready: 'Todo', progress: 'In Progress', review: 'In Review', done: 'Done', dropped: 'Canceled' },
     users: {} as Record<string, string>,
   },
@@ -125,11 +139,15 @@ function loadConfig(): Config {
     if (own.decisions?.kinds) cfg.decisions = { ...cfg.decisions, kinds: own.decisions.kinds };
     return cfg;
   } catch (e: any) {
-    console.error(`.bosun/config.json: ${e.message}. Using the defaults.`);
+    console.error(`.botsman/config.json: ${e.message}. Using the defaults.`);
     return DEFAULT_CONFIG;
   }
 }
 const CFG = loadConfig();
+if (cmd !== 'init' && !NO_PROJECT && Number(CFG.version) > FORMAT) {
+  console.error(`.botsman/config.json says format version ${CFG.version}, and this script knows up to ${FORMAT}. Update the script: npx botsman@latest init --update`);
+  process.exit(1);
+}
 
 const cleanPath = (p: string) => p.replace(/^\.\//, '').replace(/\/+$/, '');
 const DELIVERY_REL = cleanPath(CFG.paths.delivery);
@@ -140,6 +158,8 @@ const QUESTIONS_DIR = join(DELIVERY, 'questions');
 const DECISIONS_DIR = join(ROOT, DECISIONS_REL);
 const ARCH_DIR = join(ROOT, CFG.paths.architecture);
 const CRITERIA_FILE = join(ROOT, CFG.paths.criteria);
+const REQUIREMENTS_FILE = join(ROOT, CFG.paths.requirements);
+const OVERVIEW_FILE = join(ARCH_DIR, 'overview.md');
 // How to call this script from the project root, for the messages it prints.
 const SELF = relative(ROOT, SCRIPT).startsWith('..') ? SCRIPT : relative(ROOT, SCRIPT);
 const RUN = `node ${SELF}`;
@@ -149,6 +169,7 @@ const RUN = `node ${SELF}`;
 const KINDS = CFG.vocab.kinds;
 const AREAS = CFG.vocab.areas;
 const TASK_STATUS = ['todo', 'done', 'dropped'];
+const SIZES = ['small', 'standard'];
 const DECISION_STATUS = ['open', 'proposed', 'decided', 'superseded', 'rejected'];
 const QUESTION_STATUS = ['open', 'answered', 'promoted'];
 const VERIFY = ['unit', 'integration', 'e2e', 'contract', 'manual', 'review', 'doc'];
@@ -229,7 +250,7 @@ const nowStamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
 
 function configRe(what: string, source: string, flags = ''): RegExp {
   try { return new RegExp(source, flags); } catch (e: any) {
-    console.error(`.bosun/config.json: ${what} is not a valid pattern (${e.message}).`);
+    console.error(`.botsman/config.json: ${what} is not a valid pattern (${e.message}).`);
     process.exit(1);
   }
 }
@@ -268,7 +289,7 @@ function section(body: string, title: string): string | null {
 }
 
 // ---------- staging overlay ----------
-// Parallel breakdown agents write into .bosun/staging/<KEY>/ using the repo's own paths.
+// Parallel breakdown agents write into .botsman/staging/<KEY>/ using the repo's own paths.
 // With --staging, those files are read on top of the real ones (a staged file wins).
 
 let STAGES: string[] = [];
@@ -299,7 +320,7 @@ function subdirs(dir: string): string[] {
 
 interface AC { n: number; done: boolean; trace: string[]; verify: string[]; text: string; struck: boolean; line: number; evidence: string[] }
 interface Task {
-  id: string; title: string; epic: string; kind: string; area: string; status: string; owner: string | null;
+  id: string; title: string; epic: string; kind: string; area: string; size: string; status: string; owner: string | null;
   blockedBy: { id: string; contract: boolean }[]; waitsOn: string[]; placeholders: string[]; questions: string[];
   decisions: string[]; settles: string[]; related: string[]; touches: string[]; criteria: string[]; refs: string[];
   produces: string[]; consumes: string[];
@@ -377,7 +398,7 @@ function loadTasks(): { tasks: Map<string, Task>; epics: Map<string, Epic> } {
       try { parsed = parseDoc(readFileSync(f, 'utf8')); } catch (e: any) { err(where, e.message); continue; }
       const { fm: t, body: tb } = parsed;
       const task: Task = {
-        id: t.id, title: t.title, epic: t.epic, kind: t.kind, area: t.area, status: t.status, owner: t.owner ?? null,
+        id: t.id, title: t.title, epic: t.epic, kind: t.kind, area: t.area, size: t.size ?? 'standard', status: t.status, owner: t.owner ?? null,
         blockedBy: list(t.blocked_by).map(b => ({ id: b.replace(/#contract$/, ''), contract: b.endsWith('#contract') })),
         waitsOn: list(t.waits_on), placeholders: list(t.placeholders), questions: list(t.questions),
         decisions: list(t.decisions), settles: list(t.settles), related: list(t.related), touches: list(t.touches), criteria: list(t.criteria), refs: list(t.refs),
@@ -472,7 +493,14 @@ function planOf(t: Task): Plan {
   planCache.set(t.id, p);
   return p;
 }
-const needsPlan = (t: Task) => CFG.plan_kinds.includes(t.kind);
+const isSmall = (t: Task) => t.size === 'small';
+const needsPlan = (t: Task) => CFG.plan_kinds.includes(t.kind) && !(isSmall(t) && !CFG.small.plan);
+// Review rounds a build needs before done.
+const minReviews = (t: Task) => (isSmall(t) ? CFG.small.min_reviews : CFG.build.min_reviews);
+const laneText = (t: Task) => `${t.size}: ${needsPlan(t) ? 'plan before code' : 'no plan'}, at least ${minReviews(t)} review round(s) in a build`;
+// Epics whose tasks are added one at a time, so they need no discussion and no architecture ref.
+const isLooseEpic = (id: string) => !!id && (id === CFG.ids.decision_epic || id === CFG.ids.backlog_epic);
+const needsSource = (t: Task) => !isSmall(t) && t.epic !== CFG.ids.backlog_epic;
 
 // ---------- git / GitHub ----------
 
@@ -480,7 +508,7 @@ function run(cmd: string, args: string[], timeout = 10000): string | null {
   try { return execFileSync(cmd, args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout, maxBuffer: 64 * 1024 * 1024 }); } catch { return null; }
 }
 const git = (args: string[]) => run('git', args);
-const gh = (args: string[]) => (process.env.BOSUN_NO_GH === '1' ? null : run('gh', args, 15000));
+const gh = (args: string[]) => (process.env.BOTSMAN_NO_GH === '1' ? null : run('gh', args, 15000));
 const refExists = (r: string) => !!git(['rev-parse', '--verify', '--quiet', r])?.trim();
 function resolveRef(branch: string): string | null {
   for (const r of [`${CFG.git.remote}/${branch}`, branch]) if (refExists(r)) return r;
@@ -490,17 +518,22 @@ function baseRef(): string { const r = `${CFG.git.remote}/${CFG.git.base}`; retu
 const currentBranch = () => git(['rev-parse', '--abbrev-ref', 'HEAD'])?.trim() ?? null;
 const taskOfBranch = (b: string | null | undefined) => b?.match(BRANCH_RE)?.[1];
 
-interface Work { branch: string; pr?: number; draft?: boolean; author?: string }
+interface Work { branch: string; pr?: number; draft?: boolean; author?: string; updated?: string }
+const later = (a?: string, b?: string) => (!a ? b : !b ? a : +new Date(a) >= +new Date(b) ? a : b);
 const WORK_FROM_PULL_REQUESTS = 'open pull requests and local branches';
 function workInFlight(): { byTask: Map<string, Work>; merged: Map<string, number>; source: string } {
   const byTask = new Map<string, Work>();
   const merged = new Map<string, number>();
   let source = 'local branches';
-  const out = git(['for-each-ref', '--format=%(refname:short)', `refs/heads/${BRANCH}`, `refs/remotes/${CFG.git.remote}/${BRANCH}`]);
-  for (const ref of (out ?? '').split('\n').filter(Boolean)) {
+  const out = git(['for-each-ref', '--format=%(refname:short)%09%(committerdate:iso8601-strict)', `refs/heads/${BRANCH}`, `refs/remotes/${CFG.git.remote}/${BRANCH}`]);
+  for (const line of (out ?? '').split('\n').filter(Boolean)) {
+    const [ref, date] = line.split('\t');
     const b = ref.replace(new RegExp(`^${escRe(CFG.git.remote)}/`), '');
     const id = taskOfBranch(b);
-    if (id && !byTask.has(id)) byTask.set(id, { branch: b });
+    if (!id) continue;
+    const cur = byTask.get(id);
+    if (!cur) byTask.set(id, { branch: b, updated: date || undefined });
+    else if (cur.branch === b) cur.updated = later(cur.updated, date || undefined);
   }
   // A branch whose pull request is merged is finished work, even while the branch is still on the remote.
   const done = gh(['pr', 'list', '--state', 'merged', '--limit', '200', '--json', 'number,headRefName']);
@@ -514,12 +547,12 @@ function workInFlight(): { byTask: Map<string, Work>; merged: Map<string, number
       }
     } catch { /* keep branches */ }
   }
-  const prs = gh(['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,headRefName,isDraft,author']);
+  const prs = gh(['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,headRefName,isDraft,author,updatedAt']);
   if (prs) {
     try {
       for (const pr of JSON.parse(prs)) {
         const id = taskOfBranch(pr.headRefName);
-        if (id) byTask.set(id, { branch: pr.headRefName, pr: pr.number, draft: pr.isDraft, author: pr.author?.login });
+        if (id) byTask.set(id, { branch: pr.headRefName, pr: pr.number, draft: pr.isDraft, author: pr.author?.login, updated: later(byTask.get(id)?.branch === pr.headRefName ? byTask.get(id)?.updated : undefined, pr.updatedAt) });
       }
       source = WORK_FROM_PULL_REQUESTS;
     } catch { /* keep branches */ }
@@ -530,7 +563,7 @@ function workInFlight(): { byTask: Map<string, Work>; merged: Map<string, number
 // ---------- state ----------
 
 type Flag = 'blocked' | 'decision' | 'question' | 'stale';
-interface State { flags: Flag[]; blockers: string[]; decisionsOpen: string[]; questionsOpen: string[]; stale: string[]; phase: 'done' | 'dropped' | 'review' | 'progress' | 'ready' | 'waiting'; work?: Work }
+interface State { flags: Flag[]; blockers: string[]; decisionsOpen: string[]; questionsOpen: string[]; stale: string[]; phase: 'done' | 'dropped' | 'review' | 'progress' | 'ready' | 'waiting'; work?: Work; idleDays?: number; idle: boolean }
 
 function computeStates(tasks: Map<string, Task>, decisions: Map<string, Decision>, questions: Map<string, Question>, work: Map<string, Work>): Map<string, State> {
   const st = new Map<string, State>();
@@ -564,7 +597,10 @@ function computeStates(tasks: Map<string, Task>, decisions: Map<string, Decision
     else if (w?.pr && !w.draft) phase = 'review';
     else if (w) phase = 'progress';
     else phase = flags.length ? 'waiting' : 'ready';
-    st.set(t.id, { flags, blockers, decisionsOpen, questionsOpen, stale, phase, work: w });
+    const inFlight = phase === 'progress' || phase === 'review';
+    const idleDays = inFlight && w?.updated && !isNaN(+new Date(w.updated)) ? Math.max(0, Math.floor((Date.now() - +new Date(w.updated)) / 86400e3)) : undefined;
+    const idle = idleDays !== undefined && CFG.claims.stale_days > 0 && idleDays >= CFG.claims.stale_days;
+    st.set(t.id, { flags, blockers, decisionsOpen, questionsOpen, stale, phase, work: w, idleDays, idle });
   }
   return st;
 }
@@ -809,12 +845,18 @@ function check(ctx: Ctx) {
   for (const t of tasks.values()) {
     const w = rel(t.file);
     if (!t.title) err(w, 'missing title');
-    if (t.status === 'todo' && ctx.merged.has(t.id) && !ctx.states.get(t.id)?.work) warn(w, `PR #${ctx.merged.get(t.id)} is merged but the task is not done: finish it with /bosun done (evidence, status: done)`);
+    if (t.status === 'todo' && ctx.merged.has(t.id) && !ctx.states.get(t.id)?.work) warn(w, `PR #${ctx.merged.get(t.id)} is merged but the task is not done: finish it with /botsman done (evidence, status: done)`);
     if (!epics.has(t.epic)) err(w, `unknown epic ${t.epic}`);
     else if (!t.id.startsWith(epics.get(t.epic)!.prefix + '-')) err(w, `id must use the epic prefix ${epics.get(t.epic)!.prefix}`);
     if (!KINDS.includes(t.kind)) err(w, `kind must be one of ${KINDS.join(', ')}`);
     if (!AREAS.includes(t.area)) err(w, `area must be one of ${AREAS.join(', ')}`);
     if (!TASK_STATUS.includes(t.status)) err(w, `status must be one of ${TASK_STATUS.join(', ')} (other states are computed)`);
+    if (!SIZES.includes(t.size)) err(w, `size must be one of ${SIZES.join(', ')}`);
+    if (isSmall(t)) {
+      const n = t.ac.filter(a => !a.struck).length;
+      if (n > CFG.small.max_ac) err(w, `size is small but it has ${n} AC (config small.max_ac is ${CFG.small.max_ac}): make it standard, or split it`);
+      if (t.contract != null) err(w, 'size is small but it publishes a contract: a contract task is standard');
+    }
     for (const b of t.blockedBy) {
       const bt = tasks.get(b.id);
       if (!bt) { isDecisionId(b.id) ? err(w, `${b.id} is a decision: put it in waits_on, not blocked_by`) : err(w, `blocked_by: unknown task ${b.id}`); continue; }
@@ -824,7 +866,7 @@ function check(ctx: Ctx) {
     if (t.settles.length && !['decision', 'spike'].includes(t.kind)) warn(w, 'settles is for decision and spike tasks');
     for (const k of ['waitsOn', 'placeholders', 'decisions', 'settles'] as const) for (const d of t[k]) if (!decisions.has(d)) err(w, `${k}: unknown decision ${d}`);
     for (const q of t.questions) if (!questions.has(q)) err(w, `questions: unknown question ${q}`);
-    for (const d of t.waitsOn) if (decisions.get(d)?.status === 'decided') warn(w, `${d} is decided: move it from waits_on to decisions and apply it (/bosun decide ${d})`);
+    for (const d of t.waitsOn) if (decisions.get(d)?.status === 'decided') warn(w, `${d} is decided: move it from waits_on to decisions and apply it (/botsman decide ${d})`);
     for (const d of t.placeholders) if (decisions.get(d)?.status === 'decided') warn(w, `${d} is decided: replace the placeholder values and move it to decisions`);
     for (const d of [...t.decisions, ...t.waitsOn]) {
       const dec = decisions.get(d);
@@ -833,7 +875,7 @@ function check(ctx: Ctx) {
     }
     if (!t.touches.length) warn(w, 'touches is empty');
     for (const m of t.touches) if (!moduleOk(m.replace(/:read$/, ''))) err(w, `touches: unknown module ${m} (config modules)`);
-    if (!t.refs.length && !t.criteria.length) warn(w, 'no refs and no criteria: link the requirement or the doc this task builds');
+    if (needsSource(t) && !t.refs.length && !t.criteria.length) warn(w, 'no refs and no criteria: link the requirement or the doc this task builds');
     if (!/^##\s+Requirements/m.test(t.body)) err(w, 'missing "## Requirements"');
 
     // produces / consumes
@@ -878,7 +920,7 @@ function check(ctx: Ctx) {
     }
     if (t.status === 'done') {
       if (CFG.gates.evidence) { const ev = evidenceProblems(t); for (const m of ev.errors) err(w, m); for (const m of ev.warns) warn(w, m); }
-      if (CFG.gates.rulings) for (const r of unpromoted(t, decisions)) err(w, `ruling R${r.n} is architectural and ${r.promoted ? `points at ${r.promoted}, which does not exist` : 'not promoted'}: record it with /bosun decide new, then "bosun ledger ${t.id} --promote R${r.n} --to <DECISION>"`);
+      if (CFG.gates.rulings) for (const r of unpromoted(t, decisions)) err(w, `ruling R${r.n} is architectural and ${r.promoted ? `points at ${r.promoted}, which does not exist` : 'not promoted'}: record it with /botsman decide new, then "botsman ledger ${t.id} --promote R${r.n} --to <DECISION>"`);
     }
   }
 
@@ -896,14 +938,14 @@ function check(ctx: Ctx) {
     if (e.discussed) {
       const disc = section(e.body, 'Discussion');
       if (!disc || !/^- /m.test(disc)) err(w, 'discussed is set but "## Discussion" has no entries');
-    } else if (ts.length && CFG.gates.discuss && e.id !== CFG.ids.decision_epic) {
-      warn(w, `broken down without a discussion: run /bosun discuss ${e.id} to record its gray areas`);
+    } else if (ts.length && CFG.gates.discuss && !isLooseEpic(e.id)) {
+      warn(w, `broken down without a discussion: run /botsman discuss ${e.id} to record its gray areas`);
     }
     if (CFG.gates.epic_verification) {
       const allDone = ts.length > 0 && ts.every(t => t.status === 'done');
       const report = join(e.dir, 'VERIFICATION.md');
       if (e.verified && !existsSync(report)) err(w, 'verified is set but VERIFICATION.md is missing');
-      if (allDone && !e.verified) warn(w, `every task is done: run /bosun verify ${e.id}`);
+      if (allDone && !e.verified) warn(w, `every task is done: run /botsman verify ${e.id}`);
       if (e.verified && ts.some(t => t.status !== 'done')) warn(w, `verified on ${e.verified}, but it has open tasks again: verify it again when they are done`);
     }
   }
@@ -955,6 +997,23 @@ const link = (from: string, file: string, text: string) => `[${text}](${relative
 const esc = (s: string) => String(s ?? '').replace(/\|/g, '\\|');
 const GENERATED = (cmd: string) => `<!-- Generated by \`${RUN} ${cmd}\` on ${nowStamp()} UTC. Local only (in .gitignore): do not edit. -->\n\n`;
 const who = (s: State) => (s.work?.author ? ' @' + s.work.author : '');
+const claimOf = (s: State) => `${s.work?.pr ? 'PR #' + s.work.pr : s.work?.branch ?? ''}${who(s)}`;
+// Claims with no commit and no pull request activity for config claims.stale_days, oldest first.
+const idleClaims = (ctx: Ctx) => [...ctx.states].filter(([, s]) => s.idle).sort((a, b) => b[1].idleDays! - a[1].idleDays!);
+const idleLine = (ctx: Ctx, id: string, s: State) => `${id}  ${ctx.tasks.get(id)!.title}  — ${PHASE_LABEL[s.phase]}, ${claimOf(s)}, no activity for ${s.idleDays} day(s)`;
+
+// What --json prints for a task.
+function taskJson(ctx: Ctx, t: Task) {
+  const s = ctx.states.get(t.id)!;
+  return {
+    id: t.id, title: t.title, epic: t.epic, kind: t.kind, area: t.area, size: t.size, status: t.status, owner: t.owner, file: rel(t.file),
+    phase: s.phase, flags: s.flags, blockers: s.blockers, decisions_open: s.decisionsOpen, questions_open: s.questionsOpen, stale: s.stale,
+    work: s.work ? { branch: s.work.branch, pr: s.work.pr ?? null, draft: s.work.draft ?? null, author: s.work.author ?? null, updated: s.work.updated ?? null, idle_days: s.idleDays ?? null, idle: s.idle } : null,
+    needs_plan: needsPlan(t), min_reviews: minReviews(t), chain: ctx.chain.get(t.id) ?? 0,
+    blocked_by: t.blockedBy.map(b => (b.contract ? `${b.id}#contract` : b.id)), touches: t.touches, produces: t.produces, consumes: t.consumes,
+    ac: t.ac.filter(a => !a.struck).map(a => ({ n: a.n, done: a.done, trace: a.trace, verify: a.verify, evidence: a.evidence })),
+  };
+}
 
 function writeWork(id: string, name: string, text: string): string {
   const dir = join(WORK_DIR, id);
@@ -1019,29 +1078,51 @@ function holderLine(ctx: Ctx, id: string, size: number): string {
 function cmdNext(ctx: Ctx, area?: string, limit = 5) {
   const { ready, inFlight } = rank(ctx, area);
   const out: string[] = [];
+  const near = [...ctx.states].filter(([id, s]) => s.phase === 'waiting' && (!area || ctx.tasks.get(id)!.area === area) && s.blockers.length + s.decisionsOpen.length + s.questionsOpen.length + s.stale.length === 1)
+    .sort((a, b) => (ctx.chain.get(b[0])! - ctx.chain.get(a[0])!)).slice(0, limit);
+  const top = holders(ctx, area).slice(0, limit);
+  const idle = idleClaims(ctx);
+  if (JSON_OUT) {
+    emit('next', {
+      area: area ?? null, work_source: ctx.workSource,
+      in_flight: inFlight.map(id => taskJson(ctx, ctx.tasks.get(id)!)),
+      ready: ready.map(r => ({ ...taskJson(ctx, ctx.tasks.get(r.id)!), unlocks: r.unlocks, downstream: r.downstream, overlap: r.overlap, reasons: r.reasons })),
+      one_step_away: near.map(([id]) => taskJson(ctx, ctx.tasks.get(id)!)),
+      holders: top.map(([id, set]) => ({ id, title: ctx.decisions.get(id)?.title ?? ctx.questions.get(id)?.title ?? '', type: ctx.decisions.has(id) ? 'decision' : 'question', holds: [...set].sort() })),
+      idle_claims: idle.map(([id]) => id),
+      branch_only: branchOnly(ctx),
+    });
+    return;
+  }
   out.push(`In flight (${ctx.workSource}): ${inFlight.length ? inFlight.map(id => `${id}${who(ctx.states.get(id)!)}`).join(', ') : 'nothing'}`);
   out.push('');
   if (ready.length) {
     out.push(`Ready${area ? ` (${area})` : ''}: ${ready.length} task(s). Best ${Math.min(limit, ready.length)}:`);
     for (const r of ready.slice(0, limit)) {
       const t = ctx.tasks.get(r.id)!;
-      out.push(`  ${r.id}  ${t.title}  [${t.kind}/${t.area}]`);
+      out.push(`  ${r.id}  ${t.title}  [${t.kind}/${t.area}${isSmall(t) ? '/small' : ''}]`);
       out.push(`         ${r.reasons.join(' · ')}`);
       if (t.placeholders.length) out.push(`         🧩 builds with placeholders for ${t.placeholders.join(', ')}`);
     }
   } else {
     out.push(`Nothing is ready${area ? ` in ${area}` : ''}.`);
   }
-  const near = [...ctx.states].filter(([id, s]) => s.phase === 'waiting' && (!area || ctx.tasks.get(id)!.area === area) && s.blockers.length + s.decisionsOpen.length + s.questionsOpen.length + s.stale.length === 1)
-    .sort((a, b) => (ctx.chain.get(b[0])! - ctx.chain.get(a[0])!)).slice(0, limit);
   if (near.length) {
     out.push('', 'One step from ready:');
     for (const [id, s] of near) out.push(`  ${id}  ${ctx.tasks.get(id)!.title}  — waits on ${flagText(s)}`);
   }
-  const top = holders(ctx, area).slice(0, limit);
   if (top.length) {
     out.push('', 'Decisions and questions holding the most work:');
     for (const [id, set] of top) out.push('  ' + holderLine(ctx, id, set.size));
+  }
+  const elsewhere = branchOnly(ctx);
+  if (elsewhere.length) {
+    out.push('', 'Tasks that exist only on a branch (not in this checkout yet):');
+    for (const b of elsewhere) out.push(`  ${b.id}  ${b.ref}:${b.file}`);
+  }
+  if (idle.length) {
+    out.push('', `Idle claims (${CFG.claims.stale_days}+ days without a commit or pull request activity): ask the holder, then take over with /botsman take <TASK> --take-over`);
+    for (const [id, s] of idle) out.push('  ' + idleLine(ctx, id, s));
   }
   console.log(out.join('\n'));
 }
@@ -1052,9 +1133,22 @@ function cmdShow(ctx: Ctx, id: string) {
   const t = mustTask(ctx, id);
   const s = ctx.states.get(id)!;
   const L: string[] = [];
+  if (JSON_OUT) {
+    const rels0 = relevantDecisions(ctx, id); const applied0 = appliedIds(t); const p0 = planOf(t);
+    emit('show', {
+      task: taskJson(ctx, t),
+      dependents: ctx.deps.get(id) ?? [], downstream: [...downstream(id, ctx.tasks, ctx.deps)].sort(),
+      decisions: rels0.map(r => ({ id: r.id, tier: r.tier, why: r.why, status: ctx.decisions.get(r.id)?.status ?? null, answered: applied0.has(r.id) })),
+      plan: { file: rel(p0.file), exists: p0.exists, steps: p0.steps.length, files: p0.files, rulings: p0.rulings.length },
+      criteria: t.criteria, refs: t.refs,
+    });
+    return;
+  }
   L.push(`${t.id} · ${t.title}`);
   L.push(`file: ${rel(t.file)}`);
-  L.push(`state: ${PHASE_LABEL[s.phase]}${s.flags.length ? '  ' + flagText(s) : ''}${s.work ? `  (${s.work.pr ? 'PR #' + s.work.pr : s.work.branch}${who(s)})` : ''}`);
+  L.push(`state: ${PHASE_LABEL[s.phase]}${s.flags.length ? '  ' + flagText(s) : ''}${s.work ? `  (${claimOf(s)}${s.idleDays !== undefined ? `, last activity ${s.idleDays} day(s) ago${s.idle ? ' — idle' : ''}` : ''})` : ''}`);
+  L.push(`lane: ${laneText(t)}`);
+  if (s.work && statusOnBranch(ctx, id) === 'done' && t.status !== 'done') L.push(`on its branch ${s.work.branch} the task is already done: it waits for the merge`);
   L.push(`chain behind it: ${ctx.chain.get(id)} · downstream: ${downstream(id, ctx.tasks, ctx.deps).size} · dependents: ${(ctx.deps.get(id) ?? []).join(', ') || '—'}`);
   const rels = relevantDecisions(ctx, id);
   const applied = appliedIds(t);
@@ -1130,6 +1224,13 @@ function epicCounts(ctx: Ctx, e: Epic) {
 
 function cmdEpic(ctx: Ctx, id?: string) {
   const L: string[] = [];
+  if (JSON_OUT) {
+    const wv0 = epicWaves(ctx);
+    const one = (e: Epic) => { const c = epicCounts(ctx, e); return { id: e.id, title: e.title, prefix: e.prefix, file: rel(e.file), depends_on: e.dependsOn, modules: e.modules, discussed: e.discussed, verified: e.verified, breakdown_wave: wv0.get(e.id) ?? 0, counts: { total: c.total, done: c.done, ready: c.ready, in_flight: c.flight, waiting: c.waiting }, tasks: c.ts.map(t => t.id) }; };
+    if (id && !ctx.epics.has(id)) { console.error(`unknown epic ${id}`); process.exit(1); }
+    emit('epic', id ? { epic: one(ctx.epics.get(id)!), tasks: one(ctx.epics.get(id)!).tasks.map(t => taskJson(ctx, ctx.tasks.get(t)!)) } : { epics: [...ctx.epics.values()].map(one) });
+    return;
+  }
   if (!id) {
     const wv = epicWaves(ctx);
     L.push('Epic   Tasks (done/all)  Ready  In flight  Waiting  Discussed   Verified    Title');
@@ -1173,7 +1274,7 @@ function cmdEpic(ctx: Ctx, id?: string) {
   openDec.sort((x, y) => x.id.localeCompare(y.id, 'en', { numeric: true }));
   if (openDec.length) { L.push('', 'Open or proposed decisions in its modules:'); for (const d of openDec) L.push(`  ${d.id}  ${d.title}  [${d.status}]`); }
   const report = join(e.dir, 'VERIFICATION.md');
-  L.push('', existsSync(report) ? `Verification report: ${rel(report)}` : c.total && c.done === c.total ? `Every task is done: run /bosun verify ${e.id}.` : 'Not ready for verification: tasks are still open.');
+  L.push('', existsSync(report) ? `Verification report: ${rel(report)}` : c.total && c.done === c.total ? `Every task is done: run /botsman verify ${e.id}.` : 'Not ready for verification: tasks are still open.');
   console.log(L.join('\n'));
 }
 
@@ -1186,13 +1287,14 @@ function gate(ctx: Ctx, stage: string, id: string): GateLine[] {
   const ok = (m: string) => out.push({ level: 'ok', msg: m });
   const fail = (m: string) => out.push({ level: 'fail', msg: m });
   const note = (m: string) => out.push({ level: 'warn', msg: m });
-  const off = (g: string) => note(`${g} gate is off in .bosun/config.json`);
+  const off = (g: string) => note(`${g} gate is off in .botsman/config.json`);
 
   if (stage === 'breakdown') {
     const e = ctx.epics.get(id);
     if (!e) { fail(`unknown epic ${id}`); return out; }
     if (!CFG.gates.discuss) off('discuss');
-    else if (!e.discussed) fail(`not discussed: run /bosun discuss ${id} first (gray areas answered, then "discussed: <date>" in EPIC.md)`);
+    else if (isLooseEpic(e.id)) note('tasks are added to this epic one at a time: it needs no discussion');
+    else if (!e.discussed) fail(`not discussed: run /botsman discuss ${id} first (gray areas answered, then "discussed: <date>" in EPIC.md)`);
     else ok(`discussed on ${e.discussed}`);
     const notBroken = e.dependsOn.filter(d => ![...ctx.tasks.values()].some(t => t.epic === d));
     if (notBroken.length) note(`depends on ${notBroken.join(', ')}: no tasks there yet, so consumes and blocked_by cannot point at them (plan this epic in a later wave, or link later)`);
@@ -1213,14 +1315,21 @@ function gate(ctx: Ctx, stage: string, id: string): GateLine[] {
     if (s.phase === 'ready') ok('ready');
     else if (s.phase === 'progress' || s.phase === 'review') {
       if (taskOfBranch(currentBranch()) === id) { ok(`claimed on this branch (${s.work?.branch})`); if (s.flags.length) fail(`not ready: ${flagText(s)}`); }
-      else fail(`already in flight: ${s.work?.pr ? 'PR #' + s.work.pr : s.work?.branch}${who(s)}`);
+      else {
+        const where = `${s.work?.pr ? 'PR #' + s.work.pr : s.work?.branch}${who(s)}`;
+        const age = s.idleDays === undefined ? '' : `, no activity for ${s.idleDays} day(s)`;
+        if (args.includes('--take-over')) {
+          note(`taking over from ${where}${age}${s.idle ? '' : ` — under the limit of ${CFG.claims.stale_days} day(s) (config claims.stale_days): make sure the holder agreed`}. Continue on the branch ${s.work?.branch}; do not start a second one.`);
+          if (s.flags.length) fail(`not ready: ${flagText(s)}`);
+        } else fail(`already in flight: ${where}${age}${s.idle ? `. The claim is idle: once the holder agrees, run "botsman gate take ${id} --take-over"` : ''}`);
+      }
     } else fail(`${PHASE_LABEL[s.phase]}: ${flagText(s) || 'not open'}`);
     if (!t.touches.length) fail('touches is empty');
-    if (!t.refs.length && !t.criteria.length) fail('no refs and no criteria');
+    if (needsSource(t) && !t.refs.length && !t.criteria.length) fail('no refs and no criteria');
     if (t.ac.some(a => !a.struck && (!a.trace.length || !a.verify.length))) fail('an AC has no trace or no verify method');
     const { inFlight } = rank(ctx);
     const busy = inFlight.filter(o => o !== id && ctx.tasks.get(o)!.touches.some(m => !m.endsWith(':read') && t.touches.includes(m)));
-    if (busy.length) note(`shares modules with ${busy.map(b => `${b}${who(ctx.states.get(b)!)}`).join(', ')}: after the plan, run "bosun conflicts ${id}"`);
+    if (busy.length) note(`shares modules with ${busy.map(b => `${b}${who(ctx.states.get(b)!)}`).join(', ')}: after the plan, run "botsman conflicts ${id}"`);
     const miss = coverageMissing(ctx, t);
     if (miss.length) note(`"Decisions applied" does not answer ${miss.join(', ')} yet: do it in take step 3`);
     else ok('every must-apply decision is answered');
@@ -1232,7 +1341,7 @@ function gate(ctx: Ctx, stage: string, id: string): GateLine[] {
       const miss = coverageMissing(ctx, t);
       miss.length ? fail(`"Decisions applied" does not answer ${miss.join(', ')}`) : ok('every must-apply decision is answered');
     } else off('decision coverage');
-    if (!needsPlan(t)) { note(`kind ${t.kind} needs no plan`); return out; }
+    if (!needsPlan(t)) { note(isSmall(t) && CFG.plan_kinds.includes(t.kind) ? `size small needs no plan (config small.plan); at least ${minReviews(t)} review round(s) in a build` : `kind ${t.kind} needs no plan`); return out; }
     if (!CFG.gates.plan) { off('plan'); return out; }
     const pp = planProblems(t);
     for (const m of pp.errors) fail(m);
@@ -1268,6 +1377,11 @@ function gate(ctx: Ctx, stage: string, id: string): GateLine[] {
 function cmdGate(ctx: Ctx, stage: string, id: string): number {
   const lines = gate(ctx, stage, id);
   const seen = new Set<string>();
+  if (JSON_OUT) {
+    const uniq = lines.filter(l => { const k = l.level + l.msg; if (seen.has(k)) return false; seen.add(k); return true; });
+    emit('gate', { stage, id, pass: !lines.some(l => l.level === 'fail'), lines: uniq });
+    return lines.some(l => l.level === 'fail') ? 1 : 0;
+  }
   for (const l of lines) {
     const k = l.level + l.msg; if (seen.has(k)) continue; seen.add(k);
     console.log(`${l.level === 'ok' ? '✓' : l.level === 'fail' ? '✖' : '⚠'} ${l.msg}`);
@@ -1320,6 +1434,16 @@ function cmdConflicts(ctx: Ctx, id?: string) {
   const target = id ?? taskOfBranch(currentBranch());
   const { inFlight } = rank(ctx);
   const L: string[] = [];
+  if (JSON_OUT) {
+    if (target) mustTask(ctx, target);
+    const fs0 = new Map(inFlight.map(i => [i, filesOf(ctx, i, false)]));
+    const pairs: { a: string; b: string; files: string[]; modules: string[] }[] = [];
+    const mods = (a: string, b: string) => ctx.tasks.get(a)!.touches.filter(m => !m.endsWith(':read') && ctx.tasks.get(b)!.touches.includes(m));
+    if (target) { const mine = filesOf(ctx, target, true); for (const o of inFlight.filter(x => x !== target)) { const files = overlaps(mine.files, fs0.get(o)!.files); const m = mods(o, target); if (files.length || m.length) pairs.push({ a: target, b: o, files, modules: m }); } }
+    else for (let i = 0; i < inFlight.length; i++) for (let j = i + 1; j < inFlight.length; j++) { const files = overlaps(fs0.get(inFlight[i])!.files, fs0.get(inFlight[j])!.files); if (files.length) pairs.push({ a: inFlight[i], b: inFlight[j], files, modules: mods(inFlight[i], inFlight[j]) }); }
+    emit('conflicts', { task: target ?? null, in_flight: inFlight, files: target ? [...filesOf(ctx, target, true).files].sort() : null, overlaps: pairs });
+    return;
+  }
   if (target) {
     mustTask(ctx, target);
     const mine = filesOf(ctx, target, true);
@@ -1397,16 +1521,17 @@ function briefTask(ctx: Ctx, t: Task): string {
   const s = ctx.states.get(t.id)!;
   const o: string[] = [];
   o.push(`# Brief · ${t.id} · ${t.title}`, '');
-  o.push(`Generated by \`bosun brief ${t.id}\` on ${nowStamp()} UTC. Regenerate it instead of editing it. Everything below links to the files that own it: when this brief and a file disagree, the file wins.`, '');
+  o.push(`Generated by \`botsman brief ${t.id}\` on ${nowStamp()} UTC. Regenerate it instead of editing it. Everything below links to the files that own it: when this brief and a file disagree, the file wins.`, '');
   o.push(`- State: ${PHASE_LABEL[s.phase]}${s.flags.length ? ' ' + flagText(s) : ''}`);
   o.push(`- Task file: \`${rel(t.file)}\``);
+  o.push(`- Lane: ${laneText(t)}`);
   if (needsPlan(t) || planOf(t).exists) o.push(`- Plan: \`${rel(planPath(t))}\`${planOf(t).exists ? '' : ' (not written yet)'}`);
   o.push(`- Base branch: \`${CFG.git.base}\`. Branch: \`${BRANCH}${t.id}-…\``, '');
   o.push('## The task', '');
   o.push(t.body.replace(/\n## Log[\s\S]*$/, '').trim(), '');
   const rels = relevantDecisions(ctx, t.id);
   o.push('## Decisions you must apply', '');
-  o.push('Apply decided rules only. Keep decision references in the task and plan. Follow the project instructions in CLAUDE.md for code style. If a rule looks wrong for this task, stop and report it.', '');
+  o.push(`Apply decided rules only. Keep decision references in the task and plan. Follow the project instructions in ${rulesFiles()} for code style. If a rule looks wrong for this task, stop and report it.`, '');
   for (const r of rels.filter(x => x.tier === 'must')) {
     const d = ctx.decisions.get(r.id);
     if (!d) continue;
@@ -1460,10 +1585,10 @@ function briefTask(ctx: Ctx, t: Task): string {
 function briefEpic(ctx: Ctx, e: Epic): string {
   const o: string[] = [];
   const dirName = basename(e.dir);
-  const stageRoot = join('.bosun', 'staging', e.id);
+  const stageRoot = join('.botsman', 'staging', e.id);
   o.push(`# Planner brief · ${e.id} · ${e.title}`, '');
   const decEpic = CFG.ids.decision_epic ? ctx.epics.get(CFG.ids.decision_epic) : undefined;
-  o.push(`Generated by \`bosun brief ${e.id}\` on ${nowStamp()} UTC. Rules: \`.claude/skills/bosun/references/breakdown.md\` and \`${DELIVERY_REL}/README.md\`.`, '');
+  o.push(`Generated by \`botsman brief ${e.id}\` on ${nowStamp()} UTC. Rules: \`${skillDir()}/references/breakdown.md\` and \`${DELIVERY_REL}/README.md\`.`, '');
   o.push('## Where to write', '');
   o.push(`- New task files: \`${stageRoot}/${DELIVERY_REL}/epics/${dirName}/<ID>-<slug>.md\``);
   if (decEpic) o.push(`- New decision and spike tasks (${decEpic.id}): \`${stageRoot}/${DELIVERY_REL}/epics/${basename(decEpic.dir)}/\``);
@@ -1498,7 +1623,19 @@ function briefEpic(ctx: Ctx, e: Epic): string {
     o.push(...(ts.length ? ts.map(t => `- **${t.id}** ${t.title} [${t.kind}/${t.area}] touches ${t.touches.join(', ') || '—'}${t.contract ? ' · contract ' + t.contract : ''}`) : ['- not broken down yet']), '');
   }
   const ownTasks = [...ctx.tasks.values()].filter(t => t.epic === e.id);
-  if (ownTasks.length) o.push('## Tasks this epic already has (add to them; never renumber)', '', ...ownTasks.map(t => `- **${t.id}** ${t.title} [${t.status}]`), '');
+  if (ownTasks.length) {
+    o.push('## Tasks this epic already has', '', 'They stay as they are: never renumber, rewrite or re-cut them. Write only new tasks, and link to these where the work depends on them. A change you want in one of them goes in your report as a proposed edit.', '');
+    for (const t of ownTasks) {
+      const st = ctx.states.get(t.id);
+      o.push(`- **${t.id}** ${t.title} [${t.kind}/${t.area}, ${t.status === 'todo' && st ? PHASE_LABEL[st.phase] : t.status}] touches ${t.touches.join(', ') || '—'}${t.produces.length ? ' · produces ' + t.produces.join(', ') : ''}${t.criteria.length ? ' · criteria ' + t.criteria.join(', ') : ''}`);
+    }
+    o.push('');
+    if (crit.length) {
+      const cov = coverage(ctx);
+      const gaps = crit.filter(c => !(cov.get(c.id) ?? []).length);
+      o.push('## Criteria no task traces yet', '', ...(gaps.length ? gaps.map(c => `- **${c.id}** ${c.text}`) : ['- none: every criterion of the epic is traced. New tasks come from what the person asked to add.']), '');
+    }
+  }
   return o.join('\n');
 }
 
@@ -1508,7 +1645,7 @@ function cmdReviewPack(ctx: Ctx, t: Task): string {
   const o: string[] = [];
   const base = baseRef();
   o.push(`# Review pack · ${t.id} · ${t.title}`, '');
-  o.push(`Generated by \`bosun review-pack ${t.id}\` on ${nowStamp()} UTC against \`${base}\`. Review the diff (\`git diff ${base}...HEAD\`) against this pack.`, '');
+  o.push(`Generated by \`botsman review-pack ${t.id}\` on ${nowStamp()} UTC against \`${base}\`. Review the diff (\`git diff ${base}...HEAD\`) against this pack.`, '');
   o.push('## Acceptance criteria and their evidence', '');
   for (const a of t.ac) {
     if (a.struck) continue;
@@ -1557,7 +1694,7 @@ function cmdPrBody(ctx: Ctx, t: Task) {
   if (applied.length) o.push('', `Decisions applied: ${applied.join(', ')}`);
   if (t.produces.length) o.push(`Produces: ${t.produces.join(', ')}`);
   if (t.blockedBy.length) o.push(`Builds on: ${t.blockedBy.map(b => b.id + (b.contract ? '#contract' : '')).join(', ')}`);
-  o.push('', t.status === 'done' ? '`status: done` is on this branch: merging closes the task.' : 'Not done yet: run `/bosun done ' + t.id + '` on this branch before asking for review.');
+  o.push('', t.status === 'done' ? '`status: done` is on this branch: merging closes the task.' : 'Not done yet: run `/botsman done ' + t.id + '` on this branch before asking for review.');
   console.log(o.join('\n'));
 }
 
@@ -1572,7 +1709,7 @@ function cmdLedger(ctx: Ctx, t: Task, args: string[]) {
     console.log(`${t.id} ledger (${rel(p.file)}):`);
     console.log(p.ledger.length ? p.ledger.join('\n') : '  empty');
     const u = unpromoted(t, ctx.decisions);
-    if (u.length) console.log(`\nArchitectural rulings still to promote with /bosun decide new: ${u.map(r => 'R' + r.n).join(', ')}`);
+    if (u.length) console.log(`\nArchitectural rulings still to promote with /botsman decide new: ${u.map(r => 'R' + r.n).join(', ')}`);
     return;
   }
   if (!p.exists) { console.error(`${t.id} has no plan: write ${rel(p.file)} first`); process.exit(1); }
@@ -1586,7 +1723,7 @@ function cmdLedger(ctx: Ctx, t: Task, args: string[]) {
   if (promote) {
     const target = val('--to');
     if (!target || !isDecisionId(target)) { console.error('usage: ledger <TASK> --promote R2 --to <DECISION>'); process.exit(1); }
-    if (!ctx.decisions.has(target)) { console.error(`${target} does not exist: write it first with /bosun decide new`); process.exit(1); }
+    if (!ctx.decisions.has(target)) { console.error(`${target} does not exist: write it first with /botsman decide new`); process.exit(1); }
     const n = Number(promote.replace(/^R/, ''));
     const k = lines.findIndex(l => l.match(RULING_RE)?.[1] === String(n));
     if (k < 0) { console.error(`no ruling R${n}`); process.exit(1); }
@@ -1657,7 +1794,8 @@ function cmdStandup(ctx: Ctx, sinceArg: string) {
   L.push('## Needs attention', '');
   const att: string[] = [];
   for (const [id, s] of ctx.states) if ((s.phase === 'progress' || s.phase === 'review') && s.stale.length) att.push(`- ${id} is in flight but stale: ${s.stale.join(', ')} changed`);
-  for (const [id, pr] of ctx.merged) { const t = ctx.tasks.get(id); if (t?.status === 'todo' && !ctx.states.get(id)?.work) att.push(`- ${id}: PR #${pr} is merged but the task is not done; finish it with /bosun done`); }
+  for (const [id, s] of idleClaims(ctx)) att.push(`- Idle claim: ${idleLine(ctx, id, s)}`);
+  for (const [id, pr] of ctx.merged) { const t = ctx.tasks.get(id); if (t?.status === 'todo' && !ctx.states.get(id)?.work) att.push(`- ${id}: PR #${pr} is merged but the task is not done; finish it with /botsman done`); }
   for (const [id, set] of holders(ctx).slice(0, 3)) att.push(`- ${holderLine(ctx, id, set.size)}`);
   const openQ = [...ctx.questions.values()].filter(q => q.status === 'open');
   if (openQ.length) att.push(`- Open questions: ${openQ.map(q => `${q.id} (ask ${q.ask})`).join(', ')}`);
@@ -1677,7 +1815,7 @@ function withLock<T>(fn: () => T): T {
   const lock = join(STAGING_DIR, '.lock');
   for (let i = 0; ; i++) {
     try { mkdirSync(lock); break; } catch {
-      if (i > 200) { console.error(`could not lock ${rel(lock)}: remove it if no bosun is running`); process.exit(1); }
+      if (i > 200) { console.error(`could not lock ${rel(lock)}: remove it if no botsman is running`); process.exit(1); }
       sleep(25);
     }
   }
@@ -1700,7 +1838,9 @@ function nextIds(kind: string, n: number): string[] {
     if (![...epics.values()].some(e => e.prefix === prefix)) { console.error(`${prefix} is not an epic, an epic's task prefix, ${Q_PREFIX} (questions) or ${NEW_DEC} (decisions)`); process.exit(1); }
     ids = [...tasks.keys()];
   }
-  ids = [...ids, ...readReservations().map(r => r.id)];
+  // IDs taken on task branches and on the remote base branch count too, so two people never get the same one.
+  const onBranches = idsOnBranches();
+  ids = [...ids, ...readReservations().map(r => r.id), ...onBranches.tasks.keys(), ...onBranches.others];
   const re = new RegExp(`^${escRe(prefix)}-(\\d+)$`);
   const max = Math.max(0, ...ids.map(i => Number(i.match(re)?.[1] ?? 0)));
   return Array.from({ length: n }, (_, k) => `${prefix}-${String(max + 1 + k).padStart(pad, '0')}`);
@@ -1715,6 +1855,57 @@ function cmdReserve(kind: string, n: number, forKey: string) {
     return got;
   });
   console.log(ids.join('\n'));
+}
+
+// ---------- add: one task, outside a breakdown ----------
+
+function cmdAdd(): number {
+  const usage = `usage: add [EPIC] "Title" [--kind ${KINDS.join('|')}] [--area ${AREAS.join('|')}] [--size ${SIZES.join('|')}] [--touches a,b] [--blocked-by ID,ID]`;
+  const saved = problems.length;
+  const { tasks, epics } = loadTasks();
+  problems.length = saved;
+  const named = positional[0] && epics.has(positional[0]);
+  const epicId = named ? positional[0] : CFG.ids.backlog_epic;
+  const title = positional.slice(named ? 1 : 0).join(' ').trim();
+  if (!title) { console.error(usage); return 1; }
+  if (!epicId) { console.error(`Name an epic (${[...epics.keys()].join(', ') || 'none yet'}), or set ids.backlog_epic in .botsman/config.json to the epic that holds one-off tasks.\n${usage}`); return 1; }
+  const epic = epics.get(epicId);
+  if (!epic) { console.error(`unknown epic ${epicId} (config ids.backlog_epic)`); return 1; }
+  const kind = optVal('--kind') ?? 'code', area = optVal('--area') ?? AREAS[0], size = optVal('--size') ?? (epicId === CFG.ids.backlog_epic ? 'small' : 'standard');
+  if (!KINDS.includes(kind)) { console.error(`--kind must be one of ${KINDS.join(', ')}`); return 1; }
+  if (!AREAS.includes(area)) { console.error(`--area must be one of ${AREAS.join(', ')}`); return 1; }
+  if (!SIZES.includes(size)) { console.error(`--size must be one of ${SIZES.join(', ')}`); return 1; }
+  const csv = (flag: string) => (optVal(flag) ?? '').split(',').map(x => x.trim()).filter(Boolean);
+  const touches = csv('--touches'), blockedBy = csv('--blocked-by');
+  for (const m of touches) if (!moduleOk(m.replace(/:read$/, ''))) { console.error(`--touches: unknown module ${m} (config modules)`); return 1; }
+  for (const b of blockedBy) if (!tasks.has(b.replace(/#contract$/, ''))) { console.error(`--blocked-by: unknown task ${b}`); return 1; }
+  const tplFile = join(DELIVERY, '_templates', 'task.md');
+  if (!existsSync(tplFile)) { console.error(`${rel(tplFile)} is missing: restore it with init`); return 1; }
+  const tpl = readFileSync(tplFile, 'utf8');
+  const end = tpl.indexOf('\n---', 4);
+  if (!tpl.startsWith('---\n') || end < 0) { console.error(`${rel(tplFile)} has no frontmatter`); return 1; }
+  const quote = (v: string) => (/^[\w .,()/-]+$/.test(v) && !/^(null|true|false|~)$/.test(v) ? v : v.includes('"') ? `'${v.replace(/'/g, '’')}'` : `"${v}"`);
+  const slug = title.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '') || 'task';
+  const file = withLock(() => {
+    const id = nextIds(epic.prefix, 1)[0];
+    let head = tpl.slice(4, end);
+    const set = (key: string, value: string) => {
+      const re = new RegExp(`^${key}:.*$`, 'm');
+      head = re.test(head) ? head.replace(re, () => `${key}: ${value}`) : `${head}\n${key}: ${value}`;
+    };
+    set('id', id); set('title', quote(title)); set('epic', epic.id); set('kind', kind); set('area', area); set('size', size);
+    if (touches.length) set('touches', `[${touches.join(', ')}]`);
+    if (blockedBy.length) set('blocked_by', `[${blockedBy.map(b => `"${b}"`).join(', ')}]`);
+    set('decisions_synced', today());
+    const body = tpl.slice(end).replace(/^# .*$/m, () => `# ${id} · ${title}`).replace('YYYY-MM-DD created', `${today()} created`)
+      .replace(/^ +\(at done, the evidence goes under each AC[^\n]*\)\n/m, '');   // the template's hint line would read as AC text
+    const f = join(epic.dir, `${id}-${slug}.md`);
+    writeFileSync(f, `---\n${head}${body}`);
+    return { id, f };
+  });
+  if (JSON_OUT) emit('add', { id: file.id, file: rel(file.f), epic: epic.id, size });
+  else console.log(`created ${rel(file.f)}\nFill in Context, Requirements and the acceptance criteria, then run: ${RUN} check`);
+  return 0;
 }
 
 function walkFiles(dir: string): string[] {
@@ -1772,7 +1963,7 @@ const LINEAR_API = 'https://api.linear.app/graphql';
 // The board is computed from the checkout the sync runs in: the task files of the current branch (on a task branch a
 // task is done before its merge), the task branches as of the last fetch, and the pull requests gh can list. Run
 // anywhere but on a clean base branch level with the remote, a sync would move cards to the wrong states.
-const SYNC_INPUTS = [DELIVERY_REL, DECISIONS_REL, '.bosun/config.json', ...(SELF === SCRIPT ? [] : [dirname(SELF)])];
+const SYNC_INPUTS = [DELIVERY_REL, DECISIONS_REL, '.botsman/config.json', ...(SELF === SCRIPT ? [] : [dirname(SELF)])];
 
 function localSyncProblem(): string | null {
   const { base, remote } = CFG.git;
@@ -1786,7 +1977,12 @@ function localSyncProblem(): string | null {
   return null;
 }
 
-function refuseLocalSync(problem: string): never {
+function refuseLocalSync(problem: string, target = 'linear'): never {
+  if (target !== 'linear') {
+    console.error(`Not syncing to GitHub Issues from this checkout: ${problem}.`);
+    console.error(`The mirror is computed from the checkout the sync runs in, so a local sync runs only on a clean ${CFG.git.base} level with ${CFG.git.remote}/${CFG.git.base}. To preview from here: sync github --dry-run.`);
+    process.exit(1);
+  }
   console.error(`Not syncing to Linear from this checkout: ${problem}.`);
   console.error(`The board is computed from the checkout the sync runs in, so a local sync runs only on a clean ${CFG.git.base} level with ${CFG.git.remote}/${CFG.git.base}, with gh logged in.`);
   console.error('To preview from here: sync linear --dry-run. To refresh the board now: run the "Linear sync" workflow on GitHub (Actions → Linear sync → Run workflow).');
@@ -1836,8 +2032,8 @@ function repoUrl(): string {
 }
 
 const hash = (s: string) => createHash('sha1').update(s).digest('hex').slice(0, 10);
-const FOOTER_RE = /bosun:([^\s:`]+):([0-9a-f]{10})/;
-const footer = (id: string, h: string) => `\n\n---\n*Mirrored from the repo by \`bosun sync linear\`. Change the file in the repo, not this card: edits here are overwritten.*  \n\`bosun:${id}:${h}\``;
+const FOOTER_RE = /botsman:([^\s:`]+):([0-9a-f]{10})/;
+const footer = (id: string, h: string, target = 'linear') => `\n\n---\n*Mirrored from the repo by \`botsman sync ${target}\`. Change the file in the repo, not this card: edits here are overwritten.*  \n\`botsman:${id}:${h}\``;
 
 function linearIssueBody(ctx: Ctx, t: Task, repo: string): string {
   const s = ctx.states.get(t.id)!;
@@ -1879,7 +2075,7 @@ async function cmdSyncLinear(ctx: Ctx, dry: boolean) {
   const key = linearKey();
   if (!key) { console.error('No LINEAR_API_KEY: set it in the environment or in .env (never commit it).'); process.exit(1); }
   const teamKey = CFG.linear.team;
-  if (!teamKey) { console.error('Set linear.team in .bosun/config.json (the team key, for example ENG).'); process.exit(1); }
+  if (!teamKey) { console.error('Set linear.team in .botsman/config.json (the team key, for example ENG).'); process.exit(1); }
   const repo = repoUrl();
   const say = (m: string) => console.log(dry ? `[dry-run] ${m}` : m);
   const stats = { created: 0, updated: 0, unchanged: 0, canceled: 0, relAdded: 0, relRemoved: 0, links: 0, projects: 0, labels: 0 };
@@ -2053,31 +2249,34 @@ async function cmdSyncLinear(ctx: Ctx, dry: boolean) {
 
 function cmdSessionStart() {
   if (!CFG.session_start.enabled) return;
-  if (!CFG.session_start.github) process.env.BOSUN_NO_GH = '1';
+  if (!CFG.session_start.github) process.env.BOTSMAN_NO_GH = '1';
   try {
     const ctx = load(true);
     check(ctx);
     const errors = problems.filter(p => p.level === 'error').length;
-    const L: string[] = [`${CFG.project.name ? CFG.project.name + ' delivery' : 'Delivery'}: run work through the /bosun skill (${DELIVERY_REL}/README.md). The task files are the plan; \`${RUN}\` computes every state.`];
+    const L: string[] = [`${CFG.project.name ? CFG.project.name + ' delivery' : 'Delivery'}: run work through the /botsman skill (${DELIVERY_REL}/README.md). The task files are the plan; \`${RUN}\` computes every state.`];
     const branch = currentBranch();
     const cur = taskOfBranch(branch);
     if (cur && ctx.tasks.has(cur)) {
       const t = ctx.tasks.get(cur)!; const s = ctx.states.get(cur)!; const p = planOf(t);
       L.push(`This checkout is on ${branch}: ${t.id} · ${t.title} [${PHASE_LABEL[s.phase]}${s.flags.length ? ' ' + flagText(s) : ''}].`);
-      L.push(p.exists ? `Plan ${rel(p.file)}: ${p.steps.length} steps. Ledger, last entries:` : `No plan yet: ${needsPlan(t) ? 'write it before code (/bosun take step 5).' : 'none needed.'}`);
+      L.push(p.exists ? `Plan ${rel(p.file)}: ${p.steps.length} steps. Ledger, last entries:` : `No plan yet: ${needsPlan(t) ? 'write it before code (/botsman take step 5).' : `none needed (${laneText(t)}).`}`);
       if (p.exists) L.push(...(p.ledger.slice(-3).map(l => '  ' + l)), ...(p.ledger.length ? [] : ['  (empty)']));
-      L.push(t.status === 'done' ? `${t.id} is marked done on this branch: get the PR reviewed and merged.` : `Resume with /bosun build ${t.id}, or finish with /bosun done ${t.id} on this branch before review.`);
+      L.push(t.status === 'done' ? `${t.id} is marked done on this branch: get the PR reviewed and merged.` : `Resume with /botsman build ${t.id}, or finish with /botsman done ${t.id} on this branch before review.`);
     }
+    if (!ctx.epics.size) L.push(`No epics yet. ${intakeData(ctx).next}`);
     const { ready, inFlight } = rank(ctx);
     L.push(`In flight (local branches): ${inFlight.join(', ') || 'nothing'}. Ready: ${ready.length}${ready.length ? ' (best: ' + ready.slice(0, 3).map(r => r.id).join(', ') + ')' : ''}.`);
     const top = holders(ctx).slice(0, 2);
     if (top.length) L.push(`Holding the most work: ${top.map(([id, set]) => `${id} (${set.size})`).join(', ')}.`);
-    if (stageKeys().length) L.push(`Staged breakdown not applied yet: ${stageKeys().join(', ')} (bosun stage-list).`);
-    if (errors) L.push(`bosun check has ${errors} error(s): run it before changing the plan.`);
+    const idle = idleClaims(ctx);
+    if (idle.length) L.push(`Idle claims (${CFG.claims.stale_days}+ days): ${idle.map(([id, s]) => `${id} (${s.idleDays}d)`).join(', ')}.`);
+    if (stageKeys().length) L.push(`Staged breakdown not applied yet: ${stageKeys().join(', ')} (botsman stage-list).`);
+    if (errors) L.push(`botsman check has ${errors} error(s): run it before changing the plan.`);
     L.push('Iron laws: no code without an approved plan; no "done" without evidence for every AC; only decided decisions are a spec; never reuse an ID.');
     console.log(L.join('\n'));
   } catch (e: any) {
-    console.log(`bosun session-start failed (${e.message}). Run ${RUN} check.`);
+    console.log(`botsman session-start failed (${e.message}). Run ${RUN} check.`);
   }
 }
 
@@ -2104,7 +2303,7 @@ function genBoard(ctx: Ctx): string {
     const done = ts.filter(t => t.status === 'done').length;
     const marks = [e.discussed ? 'discussed' : null, e.verified ? `verified ${e.verified}` : null].filter(Boolean).join(', ');
     o.push(`### ${link(DELIVERY, e.file, `${e.id} · ${e.title}`)} — ${done}/${ts.length} done${marks ? ' · ' + marks : ''}`, '');
-    if (!ts.length) { o.push(`_Not broken down yet: run \`/bosun ${e.discussed ? 'breakdown' : 'discuss'} ${e.id}\`._`, ''); continue; }
+    if (!ts.length) { o.push(`_Not broken down yet: run \`/botsman ${e.discussed ? 'breakdown' : 'discuss'} ${e.id}\`._`, ''); continue; }
     o.push('| Task | Title | Kind | Area | State | Waiting on |', '|---|---|---|---|---|---|');
     for (const t of ts) { const s = ctx.states.get(t.id)!; o.push(`| ${link(DELIVERY, t.file, t.id)} | ${esc(t.title)} | ${t.kind} | ${t.area} | ${PHASE_LABEL[s.phase]} | ${esc(flagText(s))}${t.placeholders.length ? ' 🧩 ' + t.placeholders.join(', ') : ''} |`); }
     o.push('');
@@ -2192,21 +2391,351 @@ function genDecisionIndex(ctx: Ctx): string {
   return file;
 }
 
+// ---------- branches: what exists only on a task branch ----------
+// Task files are read from this checkout. A task, question or decision added on a branch that is not merged yet is
+// invisible here, so its ID could be handed out twice. These helpers read file names (never contents) from every task
+// branch and from the remote base branch.
+
+function planRefs(): string[] {
+  const out = git(['for-each-ref', '--format=%(refname:short)', `refs/heads/${BRANCH}`, `refs/remotes/${CFG.git.remote}/${BRANCH}`]) ?? '';
+  const refs = out.split('\n').filter(Boolean);
+  const base = `${CFG.git.remote}/${CFG.git.base}`;
+  if (refExists(base)) refs.push(base);
+  return refs;
+}
+let branchIdsCache: { tasks: Map<string, { ref: string; file: string }>; others: Set<string>; epics: Set<string> } | null = null;
+function idsOnBranches() {
+  if (branchIdsCache) return branchIdsCache;
+  const tasks = new Map<string, { ref: string; file: string }>(); const others = new Set<string>(); const epics = new Set<string>();
+  const docRe = new RegExp(`^(${DEC_SRC}|${escRe(Q_PREFIX)}-\\d+)-`);
+  for (const ref of planRefs()) {
+    const out = git(['ls-tree', '-r', '--name-only', ref, '--', `${DELIVERY_REL}/epics`, `${DELIVERY_REL}/questions`, DECISIONS_REL]) ?? '';
+    for (const f of out.split('\n').filter(x => x.endsWith('.md'))) {
+      const name = basename(f);
+      if (f.startsWith(`${DELIVERY_REL}/epics/`)) {
+        const folder = f.slice(`${DELIVERY_REL}/epics/`.length).split('/')[0];
+        if (name === 'EPIC.md') epics.add(folder);
+        const id = f.includes('/plans/') || isMetaFile(f) ? undefined : name.match(TASK_FILE_RE)?.[1];
+        if (id && !tasks.has(id)) tasks.set(id, { ref, file: f });
+      } else { const id = name.match(docRe)?.[1]; if (id) others.add(id); }
+    }
+  }
+  return (branchIdsCache = { tasks, others, epics });
+}
+// Tasks that exist on a branch (or on the remote base) and not in this checkout.
+const branchOnly = (ctx: Ctx) => [...idsOnBranches().tasks].filter(([id]) => !ctx.tasks.has(id)).map(([id, v]) => ({ id, ref: v.ref, file: v.file })).sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }));
+// The status a task has on its own branch: `done` there means it only waits for the merge.
+function statusOnBranch(ctx: Ctx, id: string): string | null {
+  const w = ctx.states.get(id)?.work; const t = ctx.tasks.get(id);
+  if (!w || !t) return null;
+  const ref = resolveRef(w.branch);
+  const txt = ref ? git(['show', `${ref}:${rel(t.file)}`]) : null;
+  if (!txt) return null;
+  try { return parseDoc(txt).fm.status ?? null; } catch { return null; }
+}
+
+// ---------- inbox: what waits on a person ----------
+
+interface InboxItem { who: string; kind: string; id: string; text: string; holds: number }
+
+function inbox(ctx: Ctx): InboxItem[] {
+  const items: InboxItem[] = [];
+  const held = new Map(holders(ctx).map(([id, set]) => [id, set.size]));
+  for (const q of ctx.questions.values()) if (q.status === 'open') items.push({ who: q.ask || 'team', kind: 'question', id: q.id, text: `${q.title} — answer it (/botsman answer ${q.id})`, holds: held.get(q.id) ?? 0 });
+  for (const d of ctx.decisions.values()) {
+    if (!['open', 'proposed'].includes(d.status) || !held.has(d.id)) continue;
+    const by = [...ctx.tasks.values()].filter(t => t.settles.includes(d.id) && open(t));
+    const worker = by.map(t => ctx.states.get(t.id)!).find(s => s.work?.author)?.work?.author;
+    items.push({ who: answeredBy(d.kind) ?? (worker ? '@' + worker : 'team'), kind: 'decision', id: d.id, text: `${d.title} [${d.status}]${by.length ? ` — settled by ${by.map(t => t.id).join(', ')}` : ` — decide it (/botsman decide ${d.id})`}`, holds: held.get(d.id)! });
+  }
+  for (const [id, s] of ctx.states) {
+    const t = ctx.tasks.get(id)!;
+    if (s.phase === 'review') items.push({ who: 'reviewers', kind: 'review', id, text: `${t.title} — ${claimOf(s)} is ready for review${s.idleDays ? `, quiet for ${s.idleDays} day(s)` : ''}`, holds: downstream(id, ctx.tasks, ctx.deps).size });
+    if (s.idle) items.push({ who: s.work?.author ? '@' + s.work.author : t.owner ?? 'holder', kind: 'idle', id, text: `${t.title} — ${claimOf(s)}, no activity for ${s.idleDays} day(s): continue it or hand it over`, holds: downstream(id, ctx.tasks, ctx.deps).size });
+    if (t.status === 'todo' && ctx.merged.has(id) && !s.work) items.push({ who: t.owner ?? 'team', kind: 'merged', id, text: `${t.title} — PR #${ctx.merged.get(id)} is merged but the task is not done (/botsman done ${id})`, holds: downstream(id, ctx.tasks, ctx.deps).size });
+  }
+  for (const e of ctx.epics.values()) {
+    const c = epicCounts(ctx, e);
+    if (CFG.gates.epic_verification && c.total && c.done === c.total && !e.verified) items.push({ who: 'team', kind: 'verify', id: e.id, text: `${e.title} — every task is done: verify it (/botsman verify ${e.id})`, holds: 0 });
+  }
+  for (const k of stageKeys()) items.push({ who: 'team', kind: 'staged', id: k, text: 'a breakdown is staged and waits for a yes (botsman stage-list)', holds: 0 });
+  return items.sort((a, b) => a.who.localeCompare(b.who) || b.holds - a.holds || a.id.localeCompare(b.id, 'en', { numeric: true }));
+}
+
+function cmdInbox(ctx: Ctx, whoArg?: string) {
+  const all = inbox(ctx);
+  const items = whoArg ? all.filter(i => i.who.toLowerCase().replace(/^@/, '').includes(whoArg.toLowerCase().replace(/^@/, ''))) : all;
+  if (JSON_OUT) { emit('inbox', { who: whoArg ?? null, items }); return; }
+  if (!items.length) { console.log(whoArg ? `Nothing waits on ${whoArg}.` : 'Nothing waits on a person.'); return; }
+  const L: string[] = [];
+  for (const who of [...new Set(items.map(i => i.who))]) {
+    L.push(`${who}:`);
+    for (const i of items.filter(x => x.who === who)) L.push(`  ${i.id}  ${i.text}${i.holds ? `  · holds ${i.holds} task(s)` : ''}`);
+  }
+  console.log(L.join('\n'));
+}
+
+// ---------- evidence: the tests behind finished work, to run again ----------
+
+function cmdEvidence(ctx: Ctx, id: string | undefined): number {
+  const epic = id ? ctx.epics.get(id) : undefined;
+  const ts = epic ? [...ctx.tasks.values()].filter(t => t.epic === epic.id && t.status === 'done') : [mustTask(ctx, id)];
+  const byFile = new Map<string, { refs: string[]; names: string[] }>();
+  let other = 0;
+  for (const t of ts) for (const a of t.ac) {
+    if (a.struck) continue;
+    for (const e of a.evidence) {
+      const m = e.match(/^test:\s*(\S+)\s*(?:"([^"]*)")?/);
+      if (!m || /^https?:/.test(m[1])) { other++; continue; }
+      const f = m[1].replace(/[:#].*$/, '');
+      if (!byFile.has(f)) byFile.set(f, { refs: [], names: [] });
+      byFile.get(f)!.refs.push(`${t.id}/AC${a.n}`);
+      if (m[2]) byFile.get(f)!.names.push(m[2]);
+    }
+  }
+  const doRun = args.includes('--run');
+  const command = CFG.verify.test_command;
+  if (doRun && !command) { console.error('evidence --run needs config verify.test_command, for example "npm test -- {file}". Without it, run the listed test files by hand.'); return 1; }
+  const q = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+  const rows = [...byFile].sort().map(([file, v]) => {
+    const exists = existsSync(join(ROOT, file));
+    let result: 'pass' | 'fail' | 'missing' | 'not run' = exists ? 'not run' : 'missing';
+    let output = '';
+    if (doRun && exists) {
+      const line = command.split('{file}').join(q(file));
+      try { execFileSync('sh', ['-c', line], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: CFG.verify.timeout_s * 1000, maxBuffer: 64 * 1024 * 1024 }); result = 'pass'; }
+      catch (e: any) { result = 'fail'; output = `${e.stdout ?? ''}${e.stderr ?? ''}`.trim().split('\n').slice(-15).join('\n'); }
+    }
+    return { file, result, proves: v.refs, tests: [...new Set(v.names)], output };
+  });
+  const bad = rows.filter(r => r.result === 'fail' || r.result === 'missing');
+  if (JSON_OUT) emit('evidence', { scope: epic ? epic.id : ts[0].id, tasks: ts.map(t => t.id), ran: doRun, files: rows, other_evidence: other });
+  else {
+    const L = [`Evidence of ${epic ? `${epic.id} (${ts.length} done task(s))` : ts[0].id}: ${rows.length} test file(s), ${other} other evidence line(s) (ci, manual, review, doc) that cannot be run again.`];
+    for (const r of rows) {
+      L.push(`  ${r.result === 'pass' ? '✓' : r.result === 'fail' ? '✖' : r.result === 'missing' ? '✖ missing' : '·'} ${r.file}  — ${r.proves.join(', ')}`);
+      if (r.output) L.push(...r.output.split('\n').map(l => '      ' + l));
+    }
+    if (!doRun && rows.length) L.push('', command ? `Run them again: ${RUN} evidence ${epic ? epic.id : ts[0].id} --run` : 'Set config verify.test_command (for example "npm test -- {file}") to run them again with --run.');
+    if (doRun) L.push('', bad.length ? `${bad.length} of ${rows.length} file(s) failed or are missing: finished work regressed.` : `All ${rows.length} file(s) pass.`);
+    console.log(L.join('\n'));
+  }
+  return bad.length ? 1 : 0;
+}
+
+// ---------- board: one local HTML page ----------
+
+function boardData(ctx: Ctx) {
+  const { ready } = rank(ctx);
+  const order = new Map(ready.map((r, i) => [r.id, i]));
+  return {
+    schema: FORMAT, project: CFG.project.name, generated: nowStamp(), work_source: ctx.workSource, stale_days: CFG.claims.stale_days,
+    epics: [...ctx.epics.values()].map(e => ({ id: e.id, title: e.title, discussed: e.discussed, verified: e.verified })),
+    tasks: [...ctx.tasks.values()].map(t => ({ ...taskJson(ctx, t), rank: order.get(t.id) ?? null, reasons: ready.find(r => r.id === t.id)?.reasons ?? [], placeholders: t.placeholders })),
+    inbox: inbox(ctx), branch_only: branchOnly(ctx),
+  };
+}
+
+function boardHtml(ctx: Ctx, refresh = 0): string {
+  const data = JSON.stringify(boardData(ctx)).replace(/</g, '\\u003c');
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+${refresh ? `<meta http-equiv="refresh" content="${refresh}">` : ''}<title>${esc(CFG.project.name || 'botsman')} · board</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2330;--dim:#667085;--line:#e3e6eb;--accent:#2f6fed;--ok:#2e7d32;--warn:#b45309;--bad:#b42318}
+@media (prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1d2128;--ink:#e6e9ef;--dim:#98a2b3;--line:#2c323c;--accent:#7aa5ff;--ok:#6fcf73;--warn:#f0b35a;--bad:#ff8a7a}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+h1{font-size:16px;margin:0 8px 0 0}header small{color:var(--dim)}
+select,input{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+main{display:grid;grid-template-columns:repeat(5,minmax(180px,1fr));gap:12px;padding:12px 16px;align-items:start;overflow-x:auto}
+aside{padding:12px 16px 0}aside .who{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:0 24px}
+section>h2{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--dim);margin:0 0 8px;display:flex;justify-content:space-between}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:8px;cursor:pointer}
+.card:hover{border-color:var(--accent)}.id{font-weight:600;font-variant-numeric:tabular-nums}.meta{color:var(--dim);font-size:12px}
+.tag{display:inline-block;font-size:11px;border:1px solid var(--line);border-radius:10px;padding:0 6px;margin:2px 4px 0 0;color:var(--dim)}
+.tag.warn{color:var(--warn);border-color:var(--warn)}.tag.bad{color:var(--bad);border-color:var(--bad)}.tag.ok{color:var(--ok);border-color:var(--ok)}
+.inbox b{display:block;margin:6px 0 4px}.inbox .item{font-size:13px;padding:4px 0;border-top:1px solid var(--line)}
+dialog{border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);max-width:640px;width:90%}dialog::backdrop{background:#0006}
+dialog h3{margin:0 0 8px}dialog dl{display:grid;grid-template-columns:120px 1fr;gap:4px 12px;margin:0}dialog dt{color:var(--dim)}dialog dd{margin:0}
+.empty{color:var(--dim);font-size:13px}
+</style></head><body>
+<header><h1 id="title"></h1><select id="epic"></select><select id="area"></select><input id="q" placeholder="Filter by ID, title, holder" size="28"><small id="stamp"></small></header>
+<aside id="inbox" class="inbox"></aside><main id="cols"></main><dialog id="dlg"></dialog>
+<script>
+const D=${data};
+const $=s=>document.querySelector(s),h=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const COLS=[['waiting','Waiting'],['ready','Ready'],['progress','In progress'],['review','In review'],['done','Done']];
+$('#title').textContent=(D.project||'botsman')+' · board';
+$('#stamp').textContent='Generated '+D.generated+' UTC · work in flight from '+D.work_source;
+$('#epic').innerHTML='<option value="">All epics</option>'+D.epics.map(e=>'<option value="'+h(e.id)+'">'+h(e.id+' · '+e.title)+'</option>').join('');
+$('#area').innerHTML='<option value="">All areas</option>'+[...new Set(D.tasks.map(t=>t.area))].sort().map(a=>'<option>'+h(a)+'</option>').join('');
+const holder=t=>t.work?(t.work.author?'@'+t.work.author:t.owner||''):'';
+function tags(t){const o=[];
+  for(const b of t.blockers)o.push(['bad','⛔ '+b]);for(const d of t.decisions_open)o.push(['warn','⚖️ '+d]);
+  for(const q of t.questions_open)o.push(['warn','❓ '+q]);for(const s of t.stale)o.push(['warn','♻️ '+s]);
+  if(t.work&&t.work.idle)o.push(['bad','idle '+t.work.idle_days+'d']);if(t.size==='small')o.push(['','small']);
+  if(t.placeholders.length)o.push(['','🧩 '+t.placeholders.join(', ')]);
+  const live=t.ac.length,done=t.ac.filter(a=>a.done).length;if(live&&t.phase!=='done')o.push([done===live?'ok':'','AC '+done+'/'+live]);
+  return o.map(([c,x])=>'<span class="tag '+c+'">'+h(x)+'</span>').join('')}
+function draw(){const e=$('#epic').value,a=$('#area').value,q=$('#q').value.toLowerCase();
+  const ts=D.tasks.filter(t=>t.status!=='dropped'&&(!e||t.epic===e)&&(!a||t.area===a)&&(!q||(t.id+' '+t.title+' '+holder(t)).toLowerCase().includes(q)));
+  let html='';
+  for(const [k,name] of COLS){let col=ts.filter(t=>t.phase===k);
+    if(k==='ready')col.sort((x,y)=>(x.rank??1e9)-(y.rank??1e9));else if(k==='waiting')col.sort((x,y)=>y.chain-x.chain);
+    html+='<section><h2><span>'+name+'</span><span>'+col.length+'</span></h2>'+(col.map(t=>'<div class="card" data-id="'+h(t.id)+'"><span class="id">'+h(t.id)+'</span> '+h(t.title)+'<div class="meta">'+h(t.kind+' · '+t.area+(holder(t)?' · '+holder(t):'')+(t.work&&t.work.pr?' · PR #'+t.work.pr:''))+'</div>'+tags(t)+'</div>').join('')||'<div class="empty">—</div>')+'</section>'}
+  let ib='<section><h2><span>Waiting on a person · '+D.inbox.length+'</span></h2><div class="who">';
+  for(const who of [...new Set(D.inbox.map(i=>i.who))]){ib+='<div><b>'+h(who)+'</b>';for(const i of D.inbox.filter(x=>x.who===who))ib+='<div class="item"><span class="id">'+h(i.id)+'</span> '+h(i.text)+(i.holds?' <span class="tag">holds '+i.holds+'</span>':'')+'</div>';ib+='</div>'}
+  if(!D.inbox.length)ib+='<div class="empty">Nothing.</div>';
+  if(D.branch_only.length){ib+='<div><b>Only on a branch</b>';for(const b of D.branch_only)ib+='<div class="item"><span class="id">'+h(b.id)+'</span> '+h(b.ref)+'</div>';ib+='</div>'}
+  $('#inbox').innerHTML=ib+'</div></section>';$('#cols').innerHTML=html}
+function show(id){const t=D.tasks.find(x=>x.id===id);if(!t)return;const row=(k,v)=>v&&v.length?'<dt>'+k+'</dt><dd>'+h(Array.isArray(v)?v.join(', '):v)+'</dd>':'';
+  $('#dlg').innerHTML='<h3>'+h(t.id+' · '+t.title)+'</h3><dl>'+row('File',t.file)+row('Epic',t.epic)+row('Lane',t.size+(t.needs_plan?' · plan':' · no plan')+' · '+t.min_reviews+' review(s)')+row('Blocked by',t.blocked_by)+row('Waits on',t.decisions_open.concat(t.questions_open))+row('Touches',t.touches)+row('Produces',t.produces)+row('Consumes',t.consumes)+row('Holder',holder(t))+row('Branch',t.work&&t.work.branch)+row('Why now',t.reasons)+row('Chain behind',String(t.chain))+'</dl><p><button onclick="this.closest(\\'dialog\\').close()">Close</button></p>';$('#dlg').showModal()}
+document.addEventListener('click',e=>{const c=e.target.closest('.card');if(c)show(c.dataset.id)});
+for(const id of ['#epic','#area','#q'])$(id).addEventListener('input',draw);
+const keep=sessionStorage.getItem('botsman-filter');if(keep){const f=JSON.parse(keep);$('#epic').value=f.e;$('#area').value=f.a;$('#q').value=f.q}
+addEventListener('beforeunload',()=>sessionStorage.setItem('botsman-filter',JSON.stringify({e:$('#epic').value,a:$('#area').value,q:$('#q').value})));
+draw();
+</script></body></html>
+`;
+}
+
+function cmdBoard() {
+  if (JSON_OUT) { emit('board', boardData(load())); return; }
+  if (!args.includes('--serve')) {
+    const f = join(WORK_DIR, 'board.html');
+    mkdirSync(WORK_DIR, { recursive: true });
+    writeFileSync(f, boardHtml(load()));
+    console.log(`wrote ${rel(f)}\nOpen it in a browser. It is a snapshot: run the command again to refresh it, or use "board --serve" for a page that reads the plan on every load.`);
+    return;
+  }
+  const port = Number(optVal('--port') ?? 4317);
+  createServer((req, res) => {
+    if (req.url !== '/' && req.url !== '/index.html') { res.writeHead(404).end('not found'); return; }
+    problems.length = 0; planCache.clear(); branchIdsCache = null;
+    try { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }).end(boardHtml(load(), 60)); }
+    catch (e: any) { res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }).end(`botsman board failed: ${e.message}`); }
+  }).on('error', (e: any) => { console.error(`board --serve: ${e.message}`); process.exit(1); })
+    .listen(port, '127.0.0.1', () => console.log(`Board on http://127.0.0.1:${port} (this machine only; it reads the plan on every load). Ctrl-C stops it.`));
+}
+
+// ---------- GitHub Issues: a one-way mirror of the plan (repo → issues) ----------
+// One issue per task, carrying the sync label, an epic label and a state label. The repo owns the title, the body,
+// those labels and open/closed; comments and anything else people add stay. It talks to GitHub only through `gh`.
+
+function cmdSyncGithub(ctx: Ctx, dry: boolean): number {
+  const G = CFG.github;
+  if (!G.issues) { console.error('The GitHub Issues mirror is off: set "github": { "issues": true } in .botsman/config.json.'); return 1; }
+  const repo = repoUrl();
+  const ghw = (a: string[], input?: string): string | null => {
+    try { return execFileSync('gh', a, { cwd: ROOT, encoding: 'utf8', input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 64 * 1024 * 1024 }); }
+    catch (e: any) { console.error(`gh ${a.slice(0, 3).join(' ')} failed: ${String(e.stderr ?? e.message).trim().split('\n')[0]}`); return null; }
+  };
+  const listed = ghw(['issue', 'list', '--label', G.label, '--state', 'all', '--limit', '1000', '--json', 'number,title,body,state,labels']);
+  if (listed === null) { console.error('Could not list issues: log in with gh auth login, and run inside a GitHub repository.'); return 1; }
+  let existing: any[];
+  try { existing = JSON.parse(listed); } catch { console.error('gh issue list did not return JSON'); return 1; }
+  const byId = new Map<string, any>();
+  for (const i of existing) { const m = String(i.body ?? '').match(FOOTER_RE); if (m) byId.set(m[1], { ...i, hash: m[2] }); }
+  const stateLabel = (s: State) => `${G.state_prefix}${s.phase === 'progress' ? 'in progress' : s.phase === 'review' ? 'in review' : s.phase}`;
+  const owned = (l: string) => l.startsWith(G.state_prefix) || l.startsWith(G.epic_prefix);
+  const plan: { id: string; action: string; run: () => boolean }[] = [];
+  const wantLabels = new Set<string>([G.label]);
+  for (const t of ctx.tasks.values()) {
+    const s = ctx.states.get(t.id)!;
+    const labels = [G.label, `${G.epic_prefix}${t.epic}`, stateLabel(s)];
+    const closed = t.status !== 'todo';
+    const title = `${t.id} · ${t.title}`;
+    const text = linearIssueBody(ctx, t, repo);
+    const h = hash([title, text, labels.join(','), closed ? t.status : 'open'].join('\n'));
+    const body = text + footer(t.id, h, 'github');
+    const cur = byId.get(t.id);
+    byId.delete(t.id);
+    if (cur?.hash === h) continue;
+    labels.forEach(l => wantLabels.add(l));
+    if (!cur) {
+      if (t.status === 'dropped') continue;   // never open an issue for work that was dropped before the mirror saw it
+      plan.push({ id: t.id, action: `create${closed ? ' and close' : ''}`, run: () => {
+        const url = ghw(['issue', 'create', '--title', title, '--body-file', '-', ...labels.flatMap(l => ['--label', l])], body);
+        if (url === null) return false;
+        return !closed || ghw(['issue', 'close', url.trim().split('\n').pop()!, '--reason', 'completed']) !== null;
+      } });
+      continue;
+    }
+    const has: string[] = (cur.labels ?? []).map((l: any) => l.name);
+    const drop = has.filter(l => owned(l) && !labels.includes(l));
+    const isClosed = String(cur.state).toUpperCase() === 'CLOSED';
+    plan.push({ id: t.id, action: `update #${cur.number}${closed && !isClosed ? ', close' : !closed && isClosed ? ', reopen' : ''}`, run: () => {
+      const n = String(cur.number);
+      if (ghw(['issue', 'edit', n, '--title', title, '--body-file', '-', ...labels.flatMap(l => ['--add-label', l]), ...drop.flatMap(l => ['--remove-label', l])], body) === null) return false;
+      if (closed && !isClosed) return ghw(['issue', 'close', n, '--reason', t.status === 'done' ? 'completed' : 'not planned']) !== null;
+      if (!closed && isClosed) return ghw(['issue', 'reopen', n]) !== null;
+      return true;
+    } });
+  }
+  for (const [id, cur] of byId) if (String(cur.state).toUpperCase() !== 'CLOSED') plan.push({ id, action: `close #${cur.number} (the task left the repo)`, run: () => ghw(['issue', 'close', String(cur.number), '--reason', 'not planned']) !== null });
+  if (!plan.length) { console.log(`GitHub issues are up to date (${ctx.tasks.size} task(s)).`); return 0; }
+  if (dry) { console.log(`Would change ${plan.length} issue(s):`); for (const p of plan) console.log(`  ${p.id}  ${p.action}`); return 0; }
+  for (const l of wantLabels) ghw(['label', 'create', l, '--force', '--color', l === G.label ? '5319e7' : l.startsWith(G.epic_prefix) ? '0e8a16' : 'c5def5']);
+  let failed = 0;
+  for (const p of plan) { const ok = p.run(); console.log(`  ${ok ? '✓' : '✖'} ${p.id}  ${p.action}`); if (!ok) failed++; }
+  console.log(`${plan.length - failed} of ${plan.length} issue(s) synced.`);
+  return failed ? 1 : 0;
+}
+
 // ---------- main ----------
 
-// ---------- init: set bosun up in a project ----------
+// ---------- init: set botsman up in a project ----------
 
-const IGNORE_MARK = '# bosun: generated summaries and working files (local only)';
-const CLAUDE_MARK = '<!-- bosun -->';
-const HOOK_COMMAND = 'node "$CLAUDE_PROJECT_DIR/tools/bosun/bosun.ts" session-start';
+const IGNORE_MARK = '# botsman: generated summaries and working files (local only)';
+// The coding agents botsman installs into. Each has its own place for the skill, the roles, the hook and the rules.
+const AGENTS = {
+  claude: { label: 'Claude Code', skill: '.claude/skills/botsman', roles: '.claude/agents', hooks: '.claude/settings.json', rules: 'CLAUDE.md', call: '/botsman' },
+  codex: { label: 'Codex', skill: '.agents/skills/botsman', roles: '.codex/agents', hooks: '.codex/hooks.json', rules: 'AGENTS.md', call: '$botsman' },
+} as const;
+type AgentName = keyof typeof AGENTS;
+const installedAgents = () => (Object.keys(AGENTS) as AgentName[]).filter(a => existsSync(join(ROOT, AGENTS[a].skill, 'SKILL.md')));
+const skillDir = () => AGENTS[installedAgents()[0] ?? 'claude'].skill;
+const rulesFiles = () => (installedAgents().length ? installedAgents() : ['claude' as AgentName]).map(a => AGENTS[a].rules).join(' or ');
+// The templates are written for Claude Code; this turns one into its Codex form.
+const forAgent = (agent: AgentName, text: string) => agent === 'claude' ? text : text
+  .replace(/\.claude\/agents\/(botsman-[a-z]+)\.md/g, '.codex/agents/$1.toml')
+  .split('.claude/skills/botsman').join(AGENTS.codex.skill).split('.claude/agents').join(AGENTS.codex.roles)
+  .split('.claude/settings.json').join(AGENTS.codex.hooks).split('CLAUDE.md').join(AGENTS.codex.rules)
+  .split('Claude Code').join(AGENTS.codex.label)
+  .replace(/(^|[\s`(|"])\/botsman(?=[\s`:,.)]|$)/gm, '$1$$botsman');
+// The messages below name skill commands the Claude Code way (/botsman next). In a project set up only for Codex, print its form.
+if (!JSON_OUT && cmd !== 'init' && ROOT && installedAgents().join() === 'codex') {
+  for (const k of ['log', 'error'] as const) {
+    const plain = console[k].bind(console);
+    console[k] = (...a: unknown[]) => plain(...a.map(x => typeof x === 'string' ? forAgent('codex', x) : x));
+  }
+}
+// A role file (Markdown with front matter) as a Codex custom agent (TOML).
+function roleToml(md: string): string {
+  const { fm, body } = parseDoc(md);
+  const str = (v: string) => JSON.stringify(String(v));
+  const text = body.trim();
+  const block = text.includes("'''") ? str(text) : `'''\n${text}\n'''`;
+  const model = fm.model && fm.model !== 'inherit' ? `model = ${str(fm.model)}\n` : '';
+  return `# Written by botsman init. Edit the role in the botsman templates, or here if you accept that an update overwrites it.\nname = ${str(fm.name)}\ndescription = ${str(fm.description)}\n${model}developer_instructions = ${block}\n`;
+}
+const CLAUDE_MARK = '<!-- botsman -->';
+const CLAUDE_END = '<!-- /botsman -->';
+const HOOK_COMMAND = 'node "$CLAUDE_PROJECT_DIR/tools/botsman/botsman.mts" session-start';
+const CODEX_HOOK_COMMAND = 'node "$(git rev-parse --show-toplevel)/tools/botsman/botsman.mts" session-start';
 
 function cmdInit(): number {
   const pkg = join(dirname(SCRIPT), '..');
-  if (!existsSync(join(pkg, 'templates', 'config.json')) || !existsSync(join(pkg, 'skill', 'SKILL.md'))) {
-    console.error('init needs the bosun repository (templates/, skill/, agents/ next to src/). Run: node <bosun repository>/src/bosun.ts init');
+  if (!existsSync(join(pkg, 'templates', 'config.json')) || !existsSync(join(pkg, 'templates', 'skill', 'SKILL.md'))) {
+    console.error('init needs the botsman package (its templates/ folder), and this is the copy inside a project. Run: npx botsman@latest init' + (args.includes('--update') ? ' --update' : ''));
     return 1;
   }
   const update = args.includes('--update');
+  // Which coding agents: the ones named, else the ones already set up here, else Claude Code.
+  const asked = optVal('--agent');
+  if (asked && !['claude', 'codex', 'both'].includes(asked)) { console.error('--agent must be claude, codex or both'); return 1; }
+  const agents: AgentName[] = asked === 'both' ? ['claude', 'codex'] : asked ? [asked as AgentName] : installedAgents().length ? installedAgents() : ['claude'];
   const say = (what: string, dest: string) => console.log(`${what.padEnd(8)} ${dest}`);
   const put = (dest: string, text: string, overwrite = false): boolean => {
     const f = join(ROOT, dest);
@@ -2223,7 +2752,7 @@ function cmdInit(): number {
   tpl.project.name = optVal('--name') ?? basename(ROOT);
   const head = git(['symbolic-ref', '--short', 'HEAD'])?.trim();
   tpl.git.base = optVal('--base') ?? head ?? tpl.git.base;
-  put('.bosun/config.json', JSON.stringify(tpl, null, 2) + '\n');
+  put('.botsman/config.json', JSON.stringify(tpl, null, 2) + '\n');
   const cfg = loadConfig();   // an existing config keeps its own paths
   const delivery = cleanPath(cfg.paths.delivery), decisions = cleanPath(cfg.paths.decisions);
   // The texts are written for the default folders: point them at this project's.
@@ -2233,15 +2762,22 @@ function cmdInit(): number {
     .split('__BASE__').join(cfg.git.base).split('__TASK_BRANCHES__').join(cfg.git.branch_prefix);
   const copy = (src: string, dest: string, overwrite = false) => put(dest, render(readFileSync(join(pkg, src), 'utf8')), overwrite);
 
-  // 2. The script, the skill and the agent roles.
-  copy('src/bosun.ts', 'tools/bosun/bosun.ts', update);
-  copy('skill/SKILL.md', '.claude/skills/bosun/SKILL.md', update);
-  for (const n of readdirSync(join(pkg, 'skill', 'references')).sort()) copy(`skill/references/${n}`, `.claude/skills/bosun/references/${n}`, update);
-  for (const n of readdirSync(join(pkg, 'agents')).sort()) copy(`agents/${n}`, `.claude/agents/${n}`, update);
+  // 2. The script, then the skill and the agent roles for each coding agent.
+  copy('src/botsman.mts', 'tools/botsman/botsman.mts', update);
+  for (const a of agents) {
+    const A = AGENTS[a];
+    const text = (src: string) => forAgent(a, render(readFileSync(join(pkg, src), 'utf8')));
+    put(`${A.skill}/SKILL.md`, text('templates/skill/SKILL.md'), update);
+    for (const n of readdirSync(join(pkg, 'templates', 'skill', 'references')).sort()) put(`${A.skill}/references/${n}`, text(`templates/skill/references/${n}`), update);
+    for (const n of readdirSync(join(pkg, 'templates', 'agents')).sort()) {
+      if (a === 'claude') put(`${A.roles}/${n}`, text(`templates/agents/${n}`), update);
+      else put(`${A.roles}/${n.replace(/\.md$/, '.toml')}`, roleToml(text(`templates/agents/${n}`)), update);
+    }
+  }
 
   // 3. The delivery and decision folders, with their templates and the process README.
-  copy('templates/docs/README.md', `${delivery}/README.md`);
-  for (const n of ['task', 'epic', 'plan', 'decision', 'question']) copy(`templates/docs/${n}.md`, `${delivery}/_templates/${n}.md`);
+  put(`${delivery}/README.md`, forAgent(agents[0], render(readFileSync(join(pkg, 'templates', 'docs', 'README.md'), 'utf8'))));
+  for (const n of ['task', 'epic', 'plan', 'decision', 'question', 'requirements', 'architecture']) put(`${delivery}/_templates/${n}.md`, forAgent(agents[0], render(readFileSync(join(pkg, 'templates', 'docs', `${n}.md`), 'utf8'))));
   for (const d of [`${delivery}/epics`, `${delivery}/questions`, ...Object.keys(cfg.decisions.kinds).map(k => `${decisions}/${k}`)]) {
     if (existsSync(join(ROOT, d))) { say('kept', d + '/'); continue; }
     mkdirSync(join(ROOT, d), { recursive: true });
@@ -2249,52 +2785,282 @@ function cmdInit(): number {
     say('created', d + '/');
   }
 
-  // 4. .gitignore: what bosun writes locally.
+  // 4. .gitignore: what botsman writes locally.
   const ignoreFile = join(ROOT, '.gitignore');
   const ignore = existsSync(ignoreFile) ? readFileSync(ignoreFile, 'utf8') : '';
   if (ignore.includes(IGNORE_MARK)) say('kept', '.gitignore');
   else {
-    const block = [IGNORE_MARK, `${delivery}/BOARD.md`, `${delivery}/ROADMAP.md`, `${delivery}/COVERAGE.md`, `${decisions}/README.md`, '.bosun/work/', '.bosun/staging/', ''].join('\n');
+    const block = [IGNORE_MARK, `${delivery}/BOARD.md`, `${delivery}/ROADMAP.md`, `${delivery}/COVERAGE.md`, `${decisions}/README.md`, '.botsman/work/', '.botsman/staging/', ''].join('\n');
     writeFileSync(ignoreFile, ignore + (ignore && !ignore.endsWith('\n') ? '\n' : '') + (ignore ? '\n' : '') + block);
     say(ignore ? 'updated' : 'created', '.gitignore');
   }
 
-  // 5. The SessionStart hook, so each Claude Code session starts with the state of the work.
-  const settingsFile = join(ROOT, '.claude', 'settings.json');
-  let settings: any = {};
-  let readable = true;
-  if (existsSync(settingsFile)) { try { settings = JSON.parse(readFileSync(settingsFile, 'utf8')); } catch { readable = false; } }
-  if (!readable) console.log(`skipped  .claude/settings.json (not valid JSON): add the SessionStart hook by hand: ${HOOK_COMMAND}`);
-  else if (JSON.stringify(settings.hooks?.SessionStart ?? []).includes('bosun.ts')) say('kept', '.claude/settings.json');
-  else {
-    const had = existsSync(settingsFile);
-    settings.hooks ??= {};
-    settings.hooks.SessionStart ??= [];
-    settings.hooks.SessionStart.push({ matcher: 'startup|resume|clear|compact', hooks: [{ type: 'command', command: HOOK_COMMAND, timeout: 20 }] });
-    mkdirSync(dirname(settingsFile), { recursive: true });
-    writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + '\n');
-    say(had ? 'updated' : 'created', '.claude/settings.json');
-  }
-
-  // 6. CLAUDE.md: the rules every session reads.
-  const claudeFile = join(ROOT, 'CLAUDE.md');
-  const claude = existsSync(claudeFile) ? readFileSync(claudeFile, 'utf8') : '';
-  if (claude.includes(CLAUDE_MARK)) say('kept', 'CLAUDE.md');
-  else {
-    const snippet = render(readFileSync(join(pkg, 'templates', 'CLAUDE.snippet.md'), 'utf8'));
-    writeFileSync(claudeFile, (claude ? claude.replace(/\s*$/, '\n\n') : `# ${cfg.project.name || basename(ROOT)}\n\n`) + snippet);
-    say(claude ? 'updated' : 'created', 'CLAUDE.md');
+  // 5. The SessionStart hook, so each session starts with the state of the work.
+  // 6. The rules every session reads: a marked section in CLAUDE.md or AGENTS.md.
+  for (const a of agents) {
+    const A = AGENTS[a];
+    const command = a === 'claude' ? HOOK_COMMAND : CODEX_HOOK_COMMAND;
+    const settingsFile = join(ROOT, A.hooks);
+    let settings: any = {};
+    let readable = true;
+    if (existsSync(settingsFile)) { try { settings = JSON.parse(readFileSync(settingsFile, 'utf8')); } catch { readable = false; } }
+    if (!readable) console.log(`skipped  ${A.hooks} (not valid JSON): add the SessionStart hook by hand: ${command}`);
+    else if (JSON.stringify(settings.hooks?.SessionStart ?? []).includes('botsman.mts')) say('kept', A.hooks);
+    else {
+      const had = existsSync(settingsFile);
+      settings.hooks ??= {};
+      settings.hooks.SessionStart ??= [];
+      settings.hooks.SessionStart.push({ matcher: 'startup|resume|clear|compact', hooks: [{ type: 'command', command, timeout: 20 }] });
+      mkdirSync(dirname(settingsFile), { recursive: true });
+      writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + '\n');
+      say(had ? 'updated' : 'created', A.hooks);
+    }
+    const rulesFile = join(ROOT, A.rules);
+    const rules = existsSync(rulesFile) ? readFileSync(rulesFile, 'utf8') : '';
+    if (rules.includes(CLAUDE_MARK)) say('kept', A.rules);
+    else {
+      const snippet = forAgent(a, render(readFileSync(join(pkg, 'templates', 'rules.snippet.md'), 'utf8'))).replace(/\s*$/, '\n') + CLAUDE_END + '\n';
+      writeFileSync(rulesFile, (rules ? rules.replace(/\s*$/, '\n\n') : `# ${cfg.project.name || basename(ROOT)}\n\n`) + snippet);
+      say(rules ? 'updated' : 'created', A.rules);
+    }
   }
 
   // 7. The Linear mirror, only when asked for.
   if (args.includes('--linear')) copy('templates/github/linear-sync.yml', '.github/workflows/linear-sync.yml');
+  if (args.includes('--github')) copy('templates/github/github-sync.yml', '.github/workflows/github-sync.yml');
 
   console.log(`
-bosun is set up in ${ROOT}.
+botsman is set up in ${ROOT}.
 Next:
-  1. Read .bosun/config.json: modules, decision kinds, the ${cfg.requirements.name} criteria file, language rules, models.
-  2. node tools/bosun/bosun.ts check
-  3. In Claude Code: /bosun discover (find the epics), then /bosun discuss and /bosun breakdown.`);
+  1. Read .botsman/config.json: modules, decision kinds, the ${cfg.requirements.name} criteria file, language rules, models.
+  2. node tools/botsman/botsman.mts check
+  3. In ${agents.map(a => AGENTS[a].label).join(' or ')}: ${AGENTS[agents[0]].call} intake when nothing is written down yet (it interviews you and writes
+     the requirements), then discover (find the epics), discuss and breakdown.${agents.includes('codex') ? `
+  Codex: skills are called as $botsman <command>. The project must be trusted, and the SessionStart hook in
+  .codex/hooks.json runs only after you approve it once with /hooks.` : ''}`);
+  return 0;
+}
+
+// ---------- epic add: one new epic from the template ----------
+
+function cmdEpicAdd(): number {
+  const usage = 'usage: epic add "Title" [--prefix XXX] [--depends-on E01,E02] [--groups 3,4] [--modules a,b]';
+  const saved = problems.length;
+  const { epics } = loadTasks();
+  const criteria = loadCriteria();
+  problems.length = saved;
+  const title = positional.slice(1).join(' ').trim();
+  if (!title) { console.error(usage); return 1; }
+  const csv = (flag: string) => (optVal(flag) ?? '').split(',').map(x => x.trim()).filter(Boolean);
+  const dependsOn = csv('--depends-on'), groups = csv('--groups'), modules = csv('--modules');
+  for (const d of dependsOn) if (!epics.has(d)) { console.error(`--depends-on: unknown epic ${d}`); return 1; }
+  for (const m of modules) if (!moduleOk(m)) { console.error(`--modules: unknown module ${m} (config modules)`); return 1; }
+  const known = new Set([...criteria.values()].map(c => c.group));
+  for (const g of groups) {
+    if (criteria.size && !known.has(g)) { console.error(`--groups: no criteria group ${g} (${RUN} criteria)`); return 1; }
+    const owner = [...epics.values()].find(e => e.groups.includes(g));
+    if (owner) { console.error(`--groups: group ${g} already belongs to ${owner.id}. A group has one epic: move it there first, or leave it out.`); return 1; }
+  }
+  const taken = new Set([...epics.values()].map(e => e.prefix));
+  let prefix = optVal('--prefix');
+  if (!prefix) {
+    const word = title.normalize('NFKD').replace(/[^A-Za-z ]+/g, '').split(/\s+/).find(w => w.length >= 3 && !/^(the|and|for|with|new)$/i.test(w));
+    if (!word) { console.error(`Give the task prefix of this epic: --prefix XXX (two to six capital letters).\n${usage}`); return 1; }
+    prefix = word.slice(0, 3).toUpperCase();
+    if (taken.has(prefix)) { console.error(`The prefix ${prefix} is taken (${[...taken].join(', ')}). Give another: --prefix XXX`); return 1; }
+  }
+  if (!/^[A-Z]{2,6}$/.test(prefix) || !TASK_RE.test(`${prefix}-01`)) { console.error(`--prefix ${prefix}: two to six capital letters that fit this project's task IDs (config ids.task)`); return 1; }
+  if (taken.has(prefix) || prefix === Q_PREFIX || prefix === NEW_DEC) { console.error(`--prefix ${prefix} is taken`); return 1; }
+  const tplFile = join(DELIVERY, '_templates', 'epic.md');
+  if (!existsSync(tplFile)) { console.error(`${rel(tplFile)} is missing: restore it with init`); return 1; }
+  const tpl = readFileSync(tplFile, 'utf8');
+  const end = tpl.indexOf('\n---', 4);
+  if (!tpl.startsWith('---\n') || end < 0) { console.error(`${rel(tplFile)} has no frontmatter`); return 1; }
+  const quote = (v: string) => (/^[\w .,()/-]+$/.test(v) && !/^(null|true|false|~)$/.test(v) ? v : v.includes('"') ? `'${v.replace(/'/g, '’')}'` : `"${v}"`);
+  const slug = title.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || prefix.toLowerCase();
+  const made = withLock(() => {
+    // Epic IDs in the repo, in staging folders and on unmerged branches all count.
+    const folders = [...idsOnBranches().epics, ...(existsSync(EPICS_DIR) ? readdirSync(EPICS_DIR) : [])];
+    const parts = [...epics.keys(), ...folders.map(f => f.split('-')[0])].map(x => x.match(/^([A-Za-z]*)(\d+)$/)).filter(Boolean) as RegExpMatchArray[];
+    const letters = parts[0]?.[1] ?? 'E', pad = Math.max(2, ...parts.map(m => m[2].length));
+    const id = letters + String(Math.max(0, ...parts.filter(m => m[1] === letters).map(m => Number(m[2]))) + 1).padStart(pad, '0');
+    let head = tpl.slice(4, end);
+    const set = (key: string, value: string) => { head = head.replace(new RegExp(`^${key}:[^#\n]*?( *#.*)?$`, 'm'), (_m, c) => `${key}: ${value}${c ?? ''}`); };
+    set('id', id); set('title', quote(title)); set('prefix', prefix!);
+    if (groups.length) set('criteria_groups', `[${groups.map(g => `"${g}"`).join(', ')}]`);
+    if (modules.length) set('modules', `[${modules.join(', ')}]`);
+    if (dependsOn.length) set('depends_on', `[${dependsOn.join(', ')}]`);
+    const dir = join(EPICS_DIR, `${id}-${slug}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'EPIC.md'), `---\n${head}${tpl.slice(end).replace(/^# .*$/m, () => `# ${id} · ${title}`)}`);
+    return { id, file: join(dir, 'EPIC.md') };
+  });
+  if (JSON_OUT) emit('epic', { added: { id: made.id, prefix, file: rel(made.file), depends_on: dependsOn, criteria_groups: groups, modules } });
+  else console.log(`created ${rel(made.file)}  (${made.id}, tasks ${prefix}-01…)\nFill in Goal, Scope, Out of scope and Exit criteria, then: /botsman discuss ${made.id} and /botsman breakdown ${made.id}`);
+  return 0;
+}
+
+// ---------- intake: requirements, criteria and a first architecture, for a project that has none ----------
+
+const REQ_SECTIONS = ['Problem', 'Users', 'Scenarios', 'In scope', 'Out of scope', 'Constraints', 'Done means'];
+
+function intakeData(ctx: Ctx) {
+  const reqRel = cleanPath(CFG.paths.requirements), critRel = cleanPath(CFG.paths.criteria);
+  const exists = existsSync(REQUIREMENTS_FILE);
+  const body = exists ? readFileSync(REQUIREMENTS_FILE, 'utf8').replace(/<!--[\s\S]*?-->/g, '') : '';
+  const empty = exists ? REQ_SECTIONS.filter(n => !section(body, n)) : [];
+  const open = (section(body, 'Open points') ?? '').split('\n').filter(l => /^\s*[-*]\s+\[ \]/.test(l)).map(l => l.replace(/^\s*[-*]\s+\[ \]\s*/, '').trim());
+  const groups = new Map<string, { group: string; title: string; count: number; epics: string[] }>();
+  for (const c of ctx.criteria.values()) {
+    if (!groups.has(c.group)) groups.set(c.group, { group: c.group, title: c.groupTitle, count: 0, epics: [...ctx.epics.values()].filter(e => e.groups.includes(c.group)).map(e => e.id) });
+    groups.get(c.group)!.count++;
+  }
+  const archDocs = existsSync(ARCH_DIR) ? readdirSync(ARCH_DIR).filter(n => n.endsWith('.md')) : [];
+  const modules = CFG.modules.length;
+  const elsewhere = !exists && ctx.criteria.size > 0;   // the project keeps its requirements in its own documents
+  let next: string;
+  if (!exists && !ctx.criteria.size) next = `Nothing is written down about what to build: /botsman intake (it starts with \`${RUN} intake --scaffold\`).`;
+  else if (empty.length) next = `Finish the requirements: ${empty.join(', ')} ${empty.length === 1 ? 'is' : 'are'} empty in ${reqRel} (/botsman intake).`;
+  else if (!ctx.criteria.size) next = `Turn the requirements into criteria: ${RUN} criteria add "Group" "Text" (/botsman intake, step 4).`;
+  else if (!modules && !archDocs.length) next = `Name the modules (config modules) and sketch the architecture: ${RUN} intake --scaffold --architecture (/botsman intake, step 5).`;
+  else if (!ctx.epics.size) next = 'The requirements are ready for the epics: /botsman discover.';
+  else {
+    const loose = [...groups.values()].filter(g => !g.epics.length);
+    next = loose.length ? `Criteria group(s) with no epic: ${loose.map(g => `${g.group} ${g.title}`).join(', ')}. Add them to an epic's criteria_groups, or run /botsman discover.` : 'Intake is complete.';
+  }
+  return {
+    requirements: { file: reqRel, exists, elsewhere, empty, open_points: open },
+    criteria: { file: critRel, count: ctx.criteria.size, groups: [...groups.values()] },
+    architecture: { folder: cleanPath(CFG.paths.architecture), documents: archDocs, modules: CFG.modules },
+    epics: ctx.epics.size, next,
+  };
+}
+
+function cmdIntake(ctx: Ctx): number {
+  if (args.includes('--scaffold')) {
+    const today = new Date().toISOString().slice(0, 10);
+    const make = (file: string, tpl: string): boolean => {
+      if (existsSync(file)) { console.log(`kept     ${rel(file)}`); return true; }
+      const src = join(DELIVERY, '_templates', tpl);
+      if (!existsSync(src)) { console.error(`${rel(src)} is missing: this project was set up by an earlier botsman. Run: npx botsman@latest init --update`); return false; }
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, readFileSync(src, 'utf8').split('__PROJECT__').join(CFG.project.name || 'Project').split('__DATE__').join(today));
+      console.log(`created  ${rel(file)}`);
+      return true;
+    };
+    if (!make(REQUIREMENTS_FILE, 'requirements.md')) return 1;
+    if (args.includes('--architecture') && !make(OVERVIEW_FILE, 'architecture.md')) return 1;
+    return 0;
+  }
+  const d = intakeData(ctx);
+  if (JSON_OUT) { emit('intake', d); return 0; }
+  const r = d.requirements;
+  const L: string[] = [];
+  L.push(`Requirements  ${r.exists ? r.file : r.elsewhere ? `no ${r.file}; the criteria come from the project's own documents` : `none (${r.file})`}`);
+  if (r.exists) L.push(`              ${r.empty.length ? `empty: ${r.empty.join(', ')}` : 'every section is filled'}`);
+  for (const o of r.open_points) L.push(`              open: ${o}`);
+  L.push(`Criteria      ${d.criteria.count ? `${d.criteria.count} in ${d.criteria.groups.length} group(s) (${d.criteria.file})` : `none (${d.criteria.file})`}`);
+  for (const g of d.criteria.groups) L.push(`              ${g.group}  ${g.title}: ${g.count}${d.epics ? ` → ${g.epics.join(', ') || 'no epic'}` : ''}`);
+  L.push(`Architecture  ${d.architecture.documents.length ? `${d.architecture.documents.length} document(s) in ${d.architecture.folder}/` : `no documents in ${d.architecture.folder}/`}; modules: ${d.architecture.modules.join(', ') || 'none named'}`);
+  L.push(`Epics         ${d.epics}`, '', `Next: ${d.next}`);
+  console.log(L.join('\n'));
+  return 0;
+}
+
+function cmdCriteria(ctx: Ctx): number {
+  if (positional[0] !== 'add') {
+    const list = [...ctx.criteria.values()];
+    if (JSON_OUT) { emit('criteria', { file: cleanPath(CFG.paths.criteria), criteria: list.map(c => ({ id: c.id, group: c.group, group_title: c.groupTitle, text: c.text })) }); return 0; }
+    if (!list.length) { console.log(`No criteria yet (${cleanPath(CFG.paths.criteria)}). Add some: ${RUN} criteria add "Group" "Text"`); return 0; }
+    let g = '';
+    for (const c of list) { if (c.group !== g) { g = c.group; console.log(`${g}  ${c.groupTitle}`); } console.log(`  ${c.id}  ${c.text}`); }
+    return 0;
+  }
+  const clean = (x: string) => x.replace(/[\t\r\n]+/g, ' ').trim();
+  const [name, ...texts] = positional.slice(1).map(clean);
+  if (!name || !texts.length || texts.some(t => !t)) { console.error('usage: criteria add "Group title or number" "Criterion text" ["Another"…]'); return 1; }
+  const added = withLock(() => {
+    const all = [...loadCriteria().values()];
+    const hit = all.find(c => c.group === name || c.groupTitle.toLowerCase() === name.toLowerCase());
+    if (!hit && /^\d+$/.test(name)) return `no group ${name}: name a new group by its title`;
+    const group = hit ? hit.group : String(Math.max(0, ...all.map(c => Number(c.group)).filter(Number.isInteger)) + 1);
+    const title = hit ? hit.groupTitle : name;
+    let n = Math.max(0, ...all.filter(c => c.group === group).map(c => Number(c.id.split('.').pop())).filter(Number.isInteger));
+    const rows = texts.map(text => ({ id: `${group}.${++n}`, group, title, text }));
+    const bad = rows.find(r => !CRITERION_RE.test(r.id));
+    if (bad) return `${bad.id} does not fit this project's criterion IDs (config requirements.criterion_id): add the lines to ${cleanPath(CFG.paths.criteria)} by hand`;
+    let text = existsSync(CRITERIA_FILE) ? readFileSync(CRITERIA_FILE, 'utf8') : '# group\tpart\tgroup title\tcriterion ID\ttext\n';
+    if (text && !text.endsWith('\n')) text += '\n';
+    mkdirSync(dirname(CRITERIA_FILE), { recursive: true });
+    // New rows go right after the last row of their group, so a group stays in one block.
+    const lines = text.split('\n'); lines.pop();
+    let at = lines.length;
+    for (let i = 0; i < lines.length; i++) if (!lines[i].startsWith('#') && lines[i].split('\t')[0] === group) at = i + 1;
+    lines.splice(at, 0, ...rows.map(r => [r.group, '-', r.title, r.id, r.text].join('\t')));
+    writeFileSync(CRITERIA_FILE, lines.join('\n') + '\n');
+    return rows;
+  });
+  if (typeof added === 'string') { console.error(added); return 1; }
+  if (JSON_OUT) emit('criteria', { added: added.map(r => ({ id: r.id, group: r.group, group_title: r.title, text: r.text })) });
+  else for (const r of added) console.log(`added ${r.id}  [${r.title}] ${r.text}`);
+  return 0;
+}
+
+// ---------- uninstall: take the tool out, leave the plan ----------
+
+function cmdUninstall(): number {
+  const yes = args.includes('--yes');
+  const steps: { what: string; run: () => void }[] = [];
+  const del = (path: string) => { if (existsSync(join(ROOT, path))) steps.push({ what: `delete ${path}`, run: () => rmSync(join(ROOT, path), { recursive: true, force: true }) }); };
+  del('tools/botsman');
+  for (const A of Object.values(AGENTS)) {
+    del(A.skill);
+    const dir = join(ROOT, A.roles);
+    if (existsSync(dir)) for (const n of readdirSync(dir).filter(x => /^botsman-.*\.(md|toml)$/.test(x)).sort()) del(`${A.roles}/${n}`);
+  }
+  del('.github/workflows/linear-sync.yml'); del('.github/workflows/github-sync.yml');
+  del('.botsman/work'); del('.botsman/staging');
+  const edit = (path: string, label: string, change: (text: string) => string | null) => {
+    const f = join(ROOT, path);
+    if (!existsSync(f)) return;
+    const before = readFileSync(f, 'utf8'); const after = change(before);
+    if (after !== null && after !== before) steps.push({ what: `${label} in ${path}`, run: () => writeFileSync(f, after) });
+  };
+  for (const A of Object.values(AGENTS)) edit(A.hooks, 'remove the SessionStart hook', text => {
+    try {
+      const j = JSON.parse(text); const list = j.hooks?.SessionStart;
+      if (!Array.isArray(list)) return null;
+      j.hooks.SessionStart = list.filter((h: any) => !JSON.stringify(h).includes('botsman.mts'));
+      if (!j.hooks.SessionStart.length) delete j.hooks.SessionStart;
+      if (!Object.keys(j.hooks).length) delete j.hooks;
+      return JSON.stringify(j, null, 2) + '\n';
+    } catch { return null; }
+  });
+  const rulesLeft: string[] = [];
+  for (const A of Object.values(AGENTS)) edit(A.rules, 'remove the botsman section', text => {
+    const a = text.indexOf(CLAUDE_MARK), b = text.indexOf(CLAUDE_END);
+    if (a < 0) return null;
+    if (b < a) { rulesLeft.push(A.rules); return null; }   // written before the end marker existed: its end is not known
+    const head = text.slice(0, a).replace(/\s*$/, ''), tail = text.slice(b + CLAUDE_END.length).trim();
+    return [head, tail].filter(Boolean).join('\n\n') + '\n';
+  });
+  edit('.gitignore', 'remove the botsman lines', text => {
+    const lines = text.split('\n'); const i = lines.indexOf(IGNORE_MARK);
+    if (i < 0) return null;
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() !== '') j++;
+    lines.splice(i > 0 && lines[i - 1].trim() === '' ? i - 1 : i, j - (i > 0 && lines[i - 1].trim() === '' ? i - 1 : i));
+    return lines.join('\n');
+  });
+  const kept = [`.botsman/config.json`, `${DELIVERY_REL}/`, `${DECISIONS_REL}/`].filter(k => existsSync(join(ROOT, k)));
+  if (!steps.length) console.log('Nothing of botsman is left to remove here.');
+  else {
+    console.log(yes ? 'Removing botsman from this project:' : 'This would remove botsman from this project (nothing is changed yet):');
+    for (const st of steps) { if (yes) st.run(); console.log(`  ${st.what}`); }
+  }
+  for (const f of rulesLeft) console.log(`  ${f}: the section after "${CLAUDE_MARK}" has no end marker, so it is left alone. Remove it by hand.`);
+  if (kept.length) console.log(`Kept, because they are your plan and not the tool: ${kept.join(', ')}. Delete them yourself if you want them gone.`);
+  if (steps.length && !yes) console.log('\nRun it again with --yes to do it.');
   return 0;
 }
 
@@ -2327,13 +3093,18 @@ switch (cmd) {
     const cov = coverage(ctx);
     const gaps = [...cov.values()].filter(v => !v.length).length;
     if (args.includes('--coverage') && gaps) warn('coverage', `${gaps} of ${cov.size} ${REQ} criteria have no AC (see COVERAGE.md)`);
+    if (JSON_OUT) {
+      const n = (l: string) => problems.filter(p => p.level === l).length;
+      emit('check', { errors: n('error'), warnings: n('warn'), problems });
+      process.exit(n('error') ? 1 : 0);
+    }
     if (!STAGES.length && stageKeys().length) console.log(`(staged, not checked: ${stageKeys().join(', ')}. Use --staging to include them.)\n`);
     process.exit(printProblems());
   }
   case 'next': { const ctx = load(); cmdNext(ctx, positional[0]); break; }
   case 'show': { const ctx = load(); cmdShow(ctx, mustTask(ctx, positional[0]).id); break; }
   case 'affected': { const ctx = load(false); cmdAffected(ctx, positional[0]); break; }
-  case 'epic': { const ctx = load(); cmdEpic(ctx, positional[0]); break; }
+  case 'epic': { if (positional[0] === 'add') process.exit(cmdEpicAdd()); const ctx = load(); cmdEpic(ctx, positional[0]); break; }
   case 'gate': { const ctx = load(); process.exit(cmdGate(ctx, positional[0], positional[1])); }
   case 'conflicts': { const ctx = load(); cmdConflicts(ctx, positional[0]); break; }
   case 'brief': {
@@ -2349,21 +3120,36 @@ switch (cmd) {
   case 'standup': { const ctx = load(); cmdStandup(ctx, optVal('--since') ?? CFG.standup.since); break; }
   case 'next-id': { if (!positional[0]) { console.error(`usage: next-id <PREFIX|EPIC|${Q_PREFIX}|${NEW_DEC}> [n]`); process.exit(1); } console.log(nextIds(positional[0], Number(positional[1] ?? 1)).join('\n')); break; }
   case 'reserve': { if (!positional[0]) { console.error(`usage: reserve <PREFIX|EPIC|${Q_PREFIX}|${NEW_DEC}> [n] --for <KEY>`); process.exit(1); } cmdReserve(positional[0], Number(positional[1] ?? 1), optVal('--for') ?? 'manual'); break; }
+  case 'add': process.exit(cmdAdd());
   case 'stage-list': cmdStageList(); break;
   case 'stage-apply': { if (!positional[0]) { console.error('usage: stage-apply <KEY|all> [--force]'); process.exit(1); } process.exit(cmdStageApply(positional[0], args.includes('--force'))); }
+  case 'inbox': cmdInbox(load(), positional[0]); break;
+  case 'intake': process.exit(cmdIntake(load()));
+  case 'criteria': process.exit(cmdCriteria(load()));
+  case 'evidence': { const ctx = load(false); process.exit(cmdEvidence(ctx, positional[0])); }
+  case 'board': cmdBoard(); break;
   case 'sync': {
-    if (positional[0] !== 'linear') { console.error('usage: sync linear [--dry-run]'); process.exit(1); }
+    if (positional[0] !== 'linear' && positional[0] !== 'github') { console.error('usage: sync <linear|github> [--dry-run]'); process.exit(1); }
     const dry = args.includes('--dry-run');
+    if (positional[0] === 'github') {
+      const p = !process.env.GITHUB_ACTIONS && !dry ? localSyncProblem() : null;
+      if (p) refuseLocalSync(p, 'github');
+      const ctx = load();
+      if (!dry && ctx.workSource !== WORK_FROM_PULL_REQUESTS) refuseLocalSync('gh could not list the pull requests, so in-progress and in-review states are unknown: log in with gh auth login, and leave BOTSMAN_NO_GH unset', 'github');
+      process.exit(cmdSyncGithub(ctx, dry));
+    }
     const guarded = !process.env.GITHUB_ACTIONS && !dry;
     const problem = guarded ? localSyncProblem() : null;
     if (problem) refuseLocalSync(problem);
     const ctx = load();
-    if (guarded && ctx.workSource !== WORK_FROM_PULL_REQUESTS) refuseLocalSync('gh could not list the pull requests: log in with gh auth login, and leave BOSUN_NO_GH unset');
+    if (guarded && ctx.workSource !== WORK_FROM_PULL_REQUESTS) refuseLocalSync('gh could not list the pull requests: log in with gh auth login, and leave BOTSMAN_NO_GH unset');
     try { await cmdSyncLinear(ctx, dry); } catch (e: any) { console.error(e.message); process.exit(1); }
     break;
   }
   case 'session-start': cmdSessionStart(); break;
   case 'init': process.exit(cmdInit());
+  case 'uninstall': process.exit(cmdUninstall());
+  case 'version': case '--version': case '-v': console.log(VERSION); break;
   case 'config': {
     const key = positional[0];
     const v = key ? key.split('.').reduce((o: any, k) => o?.[k], CFG) : CFG;
@@ -2376,44 +3162,68 @@ switch (cmd) {
     for (const f of files) console.log('wrote', rel(f));
     break;
   }
-  case 'json': { const ctx = load(); console.log(JSON.stringify(Object.fromEntries([...ctx.states].map(([id, s]) => [id, { ...s, chain: ctx.chain.get(id) }])), null, 2)); break; }
+  case 'json': {
+    const ctx = load();
+    emit('json', { work_source: ctx.workSource, tasks: [...ctx.tasks.values()].map(t => taskJson(ctx, t)), epics: [...ctx.epics.values()].map(e => ({ id: e.id, title: e.title, prefix: e.prefix, depends_on: e.dependsOn, discussed: e.discussed, verified: e.verified })) });
+    break;
+  }
   default:
     if (cmd && !NO_PROJECT) console.error(`unknown command "${cmd}"\n`);
-    console.log(`bosun — delivery planning helper
+    console.log(`botsman — delivery planning helper
 
 Setup
-  init [--name NAME] [--base BRANCH] [--linear] [--update]
-                              set bosun up in the current folder: config, script, skill, agent roles, templates,
-                              hook and .gitignore lines. Run it from the bosun repository's own src/bosun.ts.
+  init [--name NAME] [--base BRANCH] [--agent claude|codex|both] [--linear] [--github] [--update]
+                              set botsman up in the current folder: config, script, skill, agent roles, templates,
+                              hook and .gitignore lines. --agent picks the coding agent (default: the ones already
+                              set up here, else Claude Code). Run it from the package: npx botsman@latest init
                               Existing files are kept; --update overwrites the script, the skill and the roles.
+  uninstall [--yes]           list what would be removed (the script, the skill, the roles, the hook, the CLAUDE.md
+                              section, the .gitignore lines); --yes removes it. The plan and the config stay.
+  version                     the version of this script
 
 Plan
   check [--coverage] [--staging [KEY]]  validate tasks, decisions, questions, links, AC, gates and the graph (exit 1 on errors)
+  add [EPIC] "Title" [--kind K] [--area A] [--size small|standard] [--touches a,b] [--blocked-by ID,ID]
+                              one new task from the template, with the next free ID (the epic defaults to config ids.backlog_epic)
+  epic add "Title" [--prefix XXX] [--depends-on E01,E02] [--groups 3,4] [--modules a,b]
+                              one new epic from the template, with the next free epic ID and its own task prefix
   epic [EPIC]                 all epics with breakdown waves, or one epic: tasks, exit criteria, criteria gaps, verification
   affected <DECISION>         tasks that wait on, use, or share modules with a decision
   generate                    write BOARD.md, ROADMAP.md, COVERAGE.md and the decisions index (local only)
+  board [--serve [--port N]]  the board as one HTML page in .botsman/work/board.html, or served on this machine and read fresh on every load
+  intake [--scaffold] [--architecture]
+                              where the project stands before the first epic: the requirements document and its
+                              empty sections, open points, criteria, modules, and the next step. --scaffold creates
+                              the requirements document from its template; --architecture also the overview.
+  criteria [add "Group" "Text" ["Text"…]]
+                              list the requirement criteria, or add some to a group with the next free IDs
+  inbox [who]                 what waits on a person: questions, decisions, reviews, idle claims, epics to verify
 
 Parallel breakdown
   next-id <PREFIX|EPIC|${Q_PREFIX}|${NEW_DEC}> [n]        next free IDs (repo + staging + reservations)
   reserve <PREFIX|EPIC|${Q_PREFIX}|${NEW_DEC}> [n] --for KEY   reserve IDs for a planner agent (locked, safe in parallel)
-  stage-list                  what planner agents staged in .bosun/staging/
+  stage-list                  what planner agents staged in .botsman/staging/
   stage-apply <KEY|all> [--force]        move a staged set into the repo (refuses on check errors)
 
 Work
-  next [area]                 ready tasks ranked by the graph, what is one step away, what holds the most work
+  next [area]                 ready tasks ranked by the graph, what is one step away, what holds the most work, idle claims
   show <TASK>                 state, decisions to apply (must / in scope / general), contracts, plan, criteria
   gate <breakdown|take|plan|done> <ID>   the hard gate before each step (exit 1 on fail)
-  brief <TASK|EPIC>           write .bosun/work/<ID>/brief.md for an implementer or planner agent
-  review-pack <TASK>          write .bosun/work/<ID>/review-pack.md for the reviewer agent
+                              gate take <TASK> --take-over passes a task someone else holds, once they agreed
+  brief <TASK|EPIC>           write .botsman/work/<ID>/brief.md for an implementer or planner agent
+  review-pack <TASK>          write .botsman/work/<ID>/review-pack.md for the reviewer agent
   pr-body <TASK>              pull request body
   ledger <TASK> [--add TEXT | --ruling TEXT [--architectural] | --promote Rn --to DECISION]
   conflicts [TASK]            files and modules shared with work in flight (plans, branch diffs, PRs)
+  evidence <EPIC|TASK> [--run]   the test files behind finished work; --run runs each again with config verify.test_command
   standup [--since 24h]       done, in flight, ready, plan changes and what needs attention
   sync linear [--dry-run]     mirror epics and tasks to Linear (key in LINEAR_API_KEY or .env; settings in config linear)
+  sync github [--dry-run]     mirror tasks to GitHub Issues through gh (settings in config github)
   session-start               short context for the SessionStart hook
-  config [key]                the merged .bosun/config.json
-  json                        computed states as JSON
+  config [key]                the merged .botsman/config.json
+  json                        every task with its computed state, and the epics, as JSON
 
-Set BOSUN_NO_GH=1 to skip reading pull requests from GitHub.`);
+check, next, show, epic, gate, conflicts, add, inbox, evidence and board also take --json. Every JSON output carries "schema": ${FORMAT}.
+Set BOTSMAN_NO_GH=1 to skip reading pull requests from GitHub.`);
     if (cmd && !NO_PROJECT) process.exit(1);
 }

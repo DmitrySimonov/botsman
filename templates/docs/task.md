@@ -4,6 +4,7 @@ title: Short imperative title
 epic: E00
 kind: code              # decision | spike | code | infra | test | ops | design
 area: backend           # backend | frontend | infra | data | qa | product
+size: standard          # small | standard; a small task skips the plan and needs one review round
 status: todo            # todo | done | dropped (other states are computed)
 owner: null
 contract: null          # pending | merged, only for tasks that publish an API contract

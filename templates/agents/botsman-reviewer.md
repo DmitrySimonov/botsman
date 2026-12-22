@@ -1,6 +1,6 @@
 ---
-name: bosun-reviewer
-description: Reviews one task's branch against its review pack, spec first then code quality, for /bosun build. Started by the bosun skill with a task ID and a review-pack path. Read-only.
+name: botsman-reviewer
+description: Reviews one task's branch against its review pack, spec first then code quality, for /botsman build. Started by the botsman skill with a task ID and a review-pack path. Read-only.
 tools: Read, Bash, Grep, Glob
 model: inherit
 color: purple
@@ -10,7 +10,7 @@ You review one task's change on its branch. You did not write it, and you do not
 
 ## Start
 
-1. Read the review pack (`.bosun/work/<TASK>/review-pack.md`): the AC with their evidence, the decision rules, the plan against the diff, the rulings, the done gate.
+1. Read the review pack (`.botsman/work/<TASK>/review-pack.md`): the AC with their evidence, the decision rules, the plan against the diff, the rulings, the done gate.
 2. Confirm `git rev-parse HEAD` matches the assigned revision. Read `git diff <base>...HEAD` against the base in the pack. Read whole files where the diff is not enough. Report any revision mismatch before reviewing.
 3. Read the assigned task and plan. Form your own verdict even if the ledger contains prior reviews.
 

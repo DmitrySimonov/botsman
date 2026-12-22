@@ -1,11 +1,20 @@
 {
-  "name": "bosun",
-  "version": "0.1.0",
-  "description": "A delivery skill for Claude Code: tasks, gates, decisions and agent pods, driven by one script with no dependencies.",
-  "private": true,
+  "name": "botsman",
+  "version": "0.2.0",
+  "description": "A plan-ahead backlog for teams using Claude Code: tasks and decisions as Markdown in the repo, computed states, gates, agent builds. One script, no dependencies.",
+  "license": "MIT",
+  "author": "Dmitry Simonov",
+  "homepage": "https://github.com/DmitrySimonov/botsman#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/DmitrySimonov/botsman.git" },
+  "bugs": { "url": "https://github.com/DmitrySimonov/botsman/issues" },
+  "keywords": ["claude-code", "codex", "skill", "backlog", "planning", "tasks", "team", "adr", "agents"],
   "type": "module",
+  "bin": { "botsman": "dist/botsman.mjs" },
+  "files": ["dist", "src", "templates", "skills", ".claude-plugin", "CHANGELOG.md", "SECURITY.md"],
   "engines": { "node": ">=22.18" },
   "scripts": {
-    "test": "node --test test/*.test.ts"
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.ts",
+    "prepack": "node scripts/build.mjs"
   }
 }

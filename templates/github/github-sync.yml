@@ -1,0 +1,45 @@
+# Mirrors the delivery plan to GitHub Issues (repo → issues, one way): `node tools/botsman/botsman.mts sync github`.
+# Needs "github": { "issues": true } in .botsman/config.json. It uses the workflow's own token: no secret to add.
+# Written by `botsman init --github`: the base branch and the task-branch prefix below come from the config at that time.
+# There is no schedule: the issues catch up on the next event that can change a task's state, or on a run by hand.
+name: GitHub issues sync
+
+on:
+  push:
+    branches: [__BASE__]
+  pull_request:
+    types: [opened, reopened, ready_for_review, converted_to_draft, closed]
+  create:
+  delete:
+  workflow_dispatch:
+
+concurrency:
+  group: github-issues-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+jobs:
+  sync:
+    if: >-
+      contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
+      || (github.event_name == 'pull_request' && startsWith(github.event.pull_request.head.ref, '__TASK_BRANCHES__'))
+      || (contains(fromJSON('["create", "delete"]'), github.event_name) && github.event.ref_type == 'branch'
+      && startsWith(github.event.ref, '__TASK_BRANCHES__'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: __BASE__
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Sync to GitHub Issues
+        run: node tools/botsman/botsman.mts sync github
