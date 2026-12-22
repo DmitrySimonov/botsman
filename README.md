@@ -1,109 +1,101 @@
 # botsman
 
-**A backlog your coding agents work through, kept in your repository.**
+A backlog for teams that build with coding agents. It lives in your repository, and Claude Code or Codex works through it task by task.
 
-You lay the work out ahead as epics and tasks. botsman tells everyone on the team — each with their own Claude Code or Codex — what is ready, who holds what and what is blocked, and takes each task through a plan, a build and a review.
+## What it is
+
+botsman is a skill for Claude Code and Codex, plus one script with no dependencies.
+
+You describe what you want to build. botsman helps turn that into epics and tasks, stored as Markdown files next to your code. From then on anyone on the team can ask their agent "what's next?", take a task, have it planned, built and reviewed, and hand over a pull request.
+
+## Why
+
+Coding agents are good at one task in one session. A project is many tasks, several people and several weeks, and that is where things go wrong:
+
+- **The plan lives in a chat.** The next session, or the next person, does not know what was decided or what is left.
+- **Nobody knows what is safe to start.** Two people take the same thing, or someone builds on work that is not finished.
+- **"Done" means the agent said so.** There is no record of what was checked.
+- **The tracker drifts.** Statuses are typed by hand and stop matching the code within a week.
+
+botsman answers each of these:
+
+- **The plan is files in the repo.** Tasks, decisions and open questions are Markdown, versioned with the code. Every session starts by reading them.
+- **It computes what is ready.** Each task says what it depends on. A task whose dependencies are merged is ready; a task someone has a branch for is taken. Nobody types a status.
+- **Done needs evidence.** A task cannot be closed until every acceptance criterion has a test or a check written under it.
+- **The work goes in a fixed order.** Agree on the unclear points, then split into tasks, then plan, then code, then review. A script enforces the order, in your session and in CI.
+
+![The botsman board: progress by epic, what needs attention, and tasks in columns by state](docs/board.png)
+
+*The board of a demo project. botsman writes it as a single HTML page; there is no server.*
+
+## How you use it
+
+You talk to your agent with `/botsman` commands (`$botsman` in Codex).
+
+**Once, to get a plan:**
+
+| You type | What happens |
+|---|---|
+| `/botsman intake` | It interviews you and writes a short requirements document. Skip it if you have one. |
+| `/botsman discover` | It proposes the epics: the big pieces of the work |
+| `/botsman discuss E01` | It asks you about everything unclear in an epic |
+| `/botsman breakdown E01` | It writes the tasks of that epic, with their dependencies |
+
+Nothing is saved until you say yes.
+
+**Every day, to do the work:**
+
+| You type | What happens |
+|---|---|
+| `/botsman next` | Shows which tasks are ready and which one unblocks the most |
+| `/botsman take ORD-01` | Claims the task with a branch and a draft pull request, and writes a plan for you to approve |
+| `/botsman build ORD-01` | An agent implements the plan, test first. Other agents, with no memory of the build, review it. |
+| `/botsman done ORD-01` | Records the evidence and marks the pull request ready for review |
+
+Merging the pull request closes the task, and the tasks that waited for it become ready.
+
+**For a bug or a small fix**, skip the planning: `/botsman add "Fix rounding of totals"`, then `take` and `done`.
+
+## Install
+
+You need Node 22.18 or later, git, and Claude Code or Codex.
+
+From the root of your project:
 
 ```bash
 npx botsman@latest init
 ```
 
-![The botsman board: progress by epic, what needs attention, and tasks in columns by computed state](docs/board.png)
+For Codex:
 
-*The board of a demo project, written by `botsman board` as one HTML page. The columns are computed from the task files and the branches.*
-
-## What it looks like
-
-Ask the agent what to take next with `/botsman next`. It runs the script, which prints:
-
-```text
-$ node tools/botsman/botsman.mts next
-
-In flight (local branches): nothing
-
-Ready: 2 task(s). Best 2:
-  ORD-01  Place an order  [code/backend]
-         chain of 2 task(s) behind it · frees 2 task(s) right away · 2 task(s) downstream
-  ORD-04  Fix rounding of totals  [code/backend/small]
-         chain of 1 task(s) behind it
-
-One step from ready:
-  ORD-03  Show order history  — waits on ⛔ ORD-01
-  ORD-05  Search past orders  — waits on ⚖️ ADR-002
-
-Decisions and questions holding the most work:
-  Q-001  How long is the refund window?  [question, ask client] — holds 1 task(s)
-  ADR-002  Which search engine  [engineering, proposed] — holds 1 task(s)
+```bash
+npx botsman@latest init --agent codex
 ```
 
-Then work the task:
+For a team that uses both:
 
-| You type | What happens |
-|---|---|
-| `/botsman take ORD-01` | The task is claimed with a branch and a draft pull request, and a plan is written for your approval |
-| `/botsman build ORD-01` | An agent implements the plan test first; fresh agents review the result |
-| `/botsman done ORD-01` | Evidence goes under every acceptance criterion; the pull request is ready for review |
-
-Merging the pull request closes the task, and whatever it was blocking becomes ready.
-
-## How it works
-
-- **The plan is Markdown in your repo.** One file per task, decision and open question, linked to each other. No server, no database, nothing to host.
-- **Nobody types a status.** A task file says only `todo` or `done`. Blocked, ready, in progress and in review are computed from the links, the branches and the pull requests, so the board cannot drift from reality.
-- **A branch is a claim.** Once someone takes a task, nobody else is offered it. A claim with no activity for a week is flagged.
-- **Four gates keep the order.** No task breakdown before the open points are settled, no code before an approved plan, no "done" without evidence. They are a script with an exit code, so they also run in CI.
-- **Small work stays small.** A bug goes in with `/botsman add` and skips the plan.
-
-```mermaid
-flowchart LR
-  I["intake<br/>requirements"] --> E["discover<br/>epics"]
-  E --> B["breakdown<br/>tasks"]
-  B --> N["next"]
-  N --> T["take<br/>plan"]
-  T --> W["build<br/>code + review"]
-  W --> D["done<br/>evidence"]
-  D --> N
+```bash
+npx botsman@latest init --agent both
 ```
 
-More in [How botsman works](docs/how-it-works.md), including a comparison with GSD, Superpowers, Backlog.md and beads.
+This copies the skill and the script into your project. Commit them: everyone on the team, and CI, then use the same version with nothing to install. Open a new agent session and start with `/botsman intake`.
 
-## Start
+To take it out again: `node tools/botsman/botsman.mts uninstall`. Your plan stays.
 
-You need Node 22.18 or later, git, and Claude Code or Codex.
+## What it does not need
 
-1. **Install** from the root of your project, then commit what it wrote:
-
-   ```bash
-   npx botsman@latest init
-   ```
-
-   For Codex add `--agent codex`; for a team on both, `--agent both`.
-
-2. **Describe the work.** Open a new agent session and run `/botsman intake`. It interviews you and writes a short requirements document. Skip it if you already have one.
-
-3. **Get the plan.** `/botsman discover` proposes the epics. `/botsman discuss E01` settles what is unclear, and `/botsman breakdown E01` writes the tasks. Nothing is saved without your yes.
-
-4. **Work.** `/botsman next`, `take`, `build`, `done`.
-
-To see the whole plan as a board, run `node tools/botsman/botsman.mts board` and open the page it writes.
-
-In Codex, commands are written `$botsman next` instead of `/botsman next`.
+No server, no database, no account, no dependencies to install. The whole tool is one file you can read, and [SECURITY.md](SECURITY.md) lists exactly what it runs.
 
 ## Documentation
 
 | | |
 |---|---|
 | [Install, update, remove](docs/install.md) | What `init` writes, Claude Code and Codex side by side, the plugin, CI |
-| [Commands](docs/commands.md) | Every skill command and every script command |
-| [Configuration](docs/configuration.md) | `.botsman/config.json`, models, the Linear and GitHub Issues mirrors |
-| [How botsman works](docs/how-it-works.md) | The process, the build loop, the comparison |
-| [The process in full](templates/docs/README.md) | File formats, states, definitions of Ready and Done. `init` copies it into your project. |
-| [Security](SECURITY.md) | Exactly what the hook and the script run |
+| [Commands](docs/commands.md) | Every command |
+| [Configuration](docs/configuration.md) | Settings, models, mirroring tasks to Linear or GitHub Issues |
+| [How botsman works](docs/how-it-works.md) | The process in detail, and a comparison with GSD, Superpowers, Backlog.md and beads |
+| [File formats](templates/docs/README.md) | Tasks, decisions, states, the definitions of Ready and Done |
 | [Changelog](CHANGELOG.md) | What changed |
-
-## The name
-
-*Botsman* (боцман) is the Russian word for a ship's bosun, from the Dutch *bootsman*: the one who assigns the deck crew its work, checks it and reports to the captain. Here the crew is your agents, and the captain is you.
 
 ## Development
 
