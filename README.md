@@ -8,7 +8,7 @@ You lay the work out ahead as epics and tasks. botsman tells everyone on the tea
 npx botsman@latest init
 ```
 
-![The botsman board: tasks in columns by computed state, with what waits on a person on top](docs/board.png)
+![The botsman board: progress by epic, what needs attention, and tasks in columns by computed state](docs/board.png)
 
 *The board of a demo project, written by `botsman board` as one HTML page. The columns are computed from the task files and the branches.*
 

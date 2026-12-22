@@ -12,7 +12,7 @@ The first public release, under the name **botsman** (the project was called bos
 - **`epic add`**: one more epic in a plan that exists, with the next free ID. **`breakdown <EPIC> --more`** adds tasks to an epic that already has some, leaving the existing ones as they are.
 - **`add`**: one task outside a breakdown, with the next free ID. A backlog epic (`ids.backlog_epic`) takes bugs and chores without a discussion.
 - **Idle claims and take-over.** A claim with no activity for `claims.stale_days` is listed by `next`, `standup` and the session start; `gate take <TASK> --take-over` passes a task someone else holds.
-- **`board`**: the plan as one HTML page, or served on this machine. **`inbox`**: what waits on which person.
+- **`board`**: the plan as one HTML page, or served on this machine: progress by epic, what needs attention and why, tasks in columns by computed state. **`inbox`**: what waits on which person.
 - **`evidence`**: the test files behind finished work, and `--run` to run them again. Epic verification uses it as a regression check.
 - **`sync github`**: a one-way mirror to GitHub Issues through `gh`.
 - **Inline builds** (`build.mode: inline`): the main session implements, fresh agents review.
