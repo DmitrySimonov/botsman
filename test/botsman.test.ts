@@ -5,134 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const SOURCE = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'botsman.mts');
-const ENV = { ...process.env, BOTSMAN_NO_GH: '1', GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
-delete (ENV as any).LINEAR_API_KEY;
-delete (ENV as any).GITHUB_ACTIONS;
-
-interface Result { code: number; out: string; err: string }
-
-class Project {
-  dir = mkdtempSync(join(tmpdir(), 'botsman-test-'));
-  constructor(initArgs: string[] = []) {
-    this.git('init', '-q', '-b', 'main');
-    const r = this.source('init', ...initArgs);
-    assert.equal(r.code, 0, r.err);
-  }
-  git(...a: string[]) { return execFileSync('git', a, { cwd: this.dir, env: ENV, encoding: 'utf8' }); }
-  private exec(script: string, a: string[]): Result {
-    const r = spawnSync(process.execPath, [script, ...a], { cwd: this.dir, env: ENV, encoding: 'utf8' });
-    return { code: r.status ?? -1, out: r.stdout, err: r.stderr };
-  }
-  /** The script in the botsman repository (only `init` needs it). */
-  source(...a: string[]) { return this.exec(SOURCE, a); }
-  /** The copy `init` put into the project. */
-  run(...a: string[]) { return this.exec(join(this.dir, 'tools', 'botsman', 'botsman.mts'), a); }
-  write(path: string, text: string) { const f = join(this.dir, path); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, text); }
-  read(path: string) { return readFileSync(join(this.dir, path), 'utf8'); }
-  has(path: string) { return existsSync(join(this.dir, path)); }
-  config(change: (c: any) => void) { const c = JSON.parse(this.read('.botsman/config.json')); change(c); this.write('.botsman/config.json', JSON.stringify(c, null, 2)); }
-  commit(msg: string) { this.git('add', '-A'); this.git('commit', '-q', '-m', msg); }
-  done() { rmSync(this.dir, { recursive: true, force: true }); }
-}
-
-const EPIC = `---
-id: E01
-title: Orders
-prefix: ORD
-criteria_groups: [1]
-modules: [orders]
-depends_on: []
-discussed: 2026-01-10
-verified: null
----
-
-# E01 · Orders
-
-## Goal
-A customer can place an order.
-
-## Exit criteria
-- An order placed in the shop appears in the back office.
-
-## Discussion
-- **G1** Are gift orders in? → No. (developer, 2026-01-10)
-`;
-
-const DECISION = `---
-id: ADR-001
-title: Orders are written in one transaction
-kind: engineering
-status: decided
-date: 2026-01-05
-scope: [orders]
----
-
-# ADR-001 · Orders are written in one transaction
-
-## Decision
-An order and its lines are written in one transaction.
-
-## Consequences
-- **C1** A failed line rolls the whole order back.
-`;
-
-const task = (id: string, title: string, extra: string, ac: string, applied = '- **ADR-001** One transaction per order.') => `---
-id: ${id}
-title: ${title}
-epic: E01
-kind: code
-area: backend
-status: todo
-owner: null
-touches: [orders]
-criteria: ["1.1"]
-refs: ["01 §2 Orders"]
-${extra}---
-
-# ${id} · ${title}
-
-## Context
-Why.
-
-## Decisions applied
-${applied}
-
-## Requirements
-- Build it.
-
-## Acceptance criteria
-${ac}
-`;
-
-const AC1 = '- [ ] **AC1** · 1.1 · unit — A valid order is saved with its lines.\n- [ ] **AC2** · ADR-001/C1 · unit — A failed line → nothing is saved.';
-
-const PLAN = `---
-task: ORD-01
-files: [src/orders.ts]
----
-
-# Plan · ORD-01
-
-### Step 1 · AC1, AC2 · Save the order
-
-## Ledger
-`;
-
-/** A project with one epic, one decided decision, a criteria file, an architecture doc and two chained tasks. */
-function shop(): Project {
-  const p = new Project(['--name', 'Demo shop']);
-  p.write('docs/delivery/epics/E01-orders/EPIC.md', EPIC);
-  p.write('docs/decisions/engineering/ADR-001-one-transaction.md', DECISION);
-  p.write('docs/delivery/sources/criteria.tsv', '# group\tpart\ttitle\tid\ttext\n1\tA\tOrders\t1.1\tA customer can place an order\n1\tA\tOrders\t1.2\tA customer can cancel an order\n');
-  p.write('docs/architecture/01-overview.md', '# Overview\n\n## 2. Orders\n\nOrders live in the orders module.\n\n## 3. Other\n\nElsewhere.\n');
-  p.write('docs/delivery/epics/E01-orders/ORD-01-place-order.md', task('ORD-01', 'Place an order', 'produces: ["table:orders.orders"]\n', AC1));
-  p.write('docs/delivery/epics/E01-orders/ORD-02-cancel-order.md', task('ORD-02', 'Cancel an order', 'blocked_by: [ORD-01]\nconsumes: ["table:orders.orders"]\n', '- [ ] **AC1** · 1.2 · unit — A cancelled order is never shipped.'));
-  p.commit('plan');
-  return p;
-}
+import { SOURCE, ENV, Project, EPIC, DECISION, task, AC1, PLAN, shop } from './helpers.ts';
 
 test('the script runs in a project whose package.json says commonjs', () => {
   const p = new Project();
@@ -802,9 +675,10 @@ test('init --agent codex installs the skill, TOML roles, the hook and AGENTS.md;
   assert.match(skill, /^---\nname: botsman\ndescription: /);
   assert.match(skill, /`\$botsman next \[area\]`/);
   assert.match(skill, /Read `AGENTS\.md`/);
-  const all = ['.agents/skills/botsman/SKILL.md', '.agents/skills/botsman/references/build.md', '.agents/skills/botsman/references/intake.md', '.codex/agents/botsman-planner.toml', 'AGENTS.md', 'docs/delivery/README.md', 'docs/delivery/_templates/epic.md'].map(f => p.read(f)).join('\n').replace('<!-- /botsman -->', '');
+  const all = ['.agents/skills/botsman/SKILL.md', '.agents/skills/botsman/references/build.md', '.agents/skills/botsman/references/intake.md', '.agents/skills/botsman/references/regatta.md', '.codex/agents/botsman-planner.toml', '.codex/agents/botsman-candidate.toml', '.codex/agents/botsman-evaluator.toml', 'AGENTS.md', 'docs/delivery/README.md', 'docs/delivery/_templates/epic.md'].map(f => p.read(f)).join('\n').replace('<!-- /botsman -->', '');
   assert.doesNotMatch(all, /\.claude|CLAUDE\.md|Claude Code|[ `(]\/botsman /);
   assert.match(p.read('.agents/skills/botsman/references/build.md'), /\.codex\/agents\/botsman-implementer\.toml/);
+  assert.match(p.read('.agents/skills/botsman/references/regatta.md'), /^# \$botsman regatta <TASK>[\s\S]*\.codex\/agents\/botsman-candidate\.toml/);
   const role = p.read('.codex/agents/botsman-reviewer.toml');
   assert.match(role, /^name = "botsman-reviewer"\ndescription = "Reviews one task's branch[^\n]*"\ndeveloper_instructions = '''\nYou review/m);
   assert.match(role, /\n'''\n$/);
@@ -821,6 +695,7 @@ test('init --agent codex installs the skill, TOML roles, the hook and AGENTS.md;
   // adding Claude Code next to it
   assert.equal(p.source('init', '--agent', 'both').code, 0);
   assert.match(p.read('.claude/skills/botsman/SKILL.md'), /`\/botsman next \[area\]`/);
+  for (const f of ['.claude/skills/botsman/references/regatta.md', '.claude/agents/botsman-candidate.md', '.claude/agents/botsman-evaluator.md']) assert.ok(p.has(f), f);
   assert.ok(p.has('.claude/agents/botsman-reviewer.md'));
   assert.match(p.read('CLAUDE.md'), /<!-- botsman -->/);
   assert.match(p.run('intake').out, /[^$]\/botsman intake/);
