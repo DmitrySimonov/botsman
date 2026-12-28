@@ -12,6 +12,13 @@ test('an approval belongs to one version of the plan and the task, not to the co
   const p = race({ approve: false });
   assert.match(no(p, 'ORD-01'), /nobody approved this plan yet\. A committed plan is not an approved one/);
   assert.match(p.run('approve', 'ORD-01').err, /usage: approve/);
+  // long words are kept whole
+  const long = `yes, ${'and mind the totals, '.repeat(40)}thanks`;
+  const l = race({ approve: false });
+  assert.equal(l.run('approve', 'ORD-01', '--by', 'Dana', '--words', long).code, 0);
+  assert.ok(l.read(PLAN_FILE).includes(`"${long}"`));
+  assert.match(l.run('gate', 'plan', 'ORD-01').out, /✓ Dana approved this version/);
+  l.done();
   approve(p);
   assert.match(p.read(PLAN_FILE), /- \*\*Approved\*\* · plan [0-9a-f]{12} · task [0-9a-f]{12} · \d{4}-\d\d-\d\d \d\d:\d\d · by Dana · "yes, go ahead"/);
   assert.match(p.run('gate', 'plan', 'ORD-01').out, /✓ Dana approved this version of the plan/);
@@ -283,10 +290,10 @@ test('the evaluation follows from the checks: findings remove a candidate, a tie
   assert.match(evaluate(p, { ...win, candidates: { C01: blocked, C02: fine() } }, 1), /WINNER needs "recommended", one of .*: C02/);
   assert.equal(manifest(p).status, 'evaluating');
 
-  assert.match(evaluate(p, { candidates: win.candidates, outcome: 'TIE', tied: ['C01', 'C02'], why: 'the same idea twice' }), /TIE between C01 and C02/);
+  assert.match(evaluate(p, { candidates: win.candidates, outcome: 'TIE', tied: ['C01', 'C02'], why: `the same idea twice${', with small differences'.repeat(30)}, to the end` }), /TIE between C01 and C02/);
   const m = manifest(p);
   assert.deepEqual([m.status, m.outcome, m.recommended, m.tied], ['passed', 'TIE', null, ['C01', 'C02']]);
-  assert.match(p.read(`${RUN1}/report.md`), /\*\*TIE between C01 and C02\.\*\*[\s\S]*Model: secret-model\. Time: \d+ s\. Use: 12k tokens[\s\S]*Use: not reported by the host/);
+  assert.match(p.read(`${RUN1}/report.md`), /\*\*TIE between C01 and C02\.\*\* the same idea twice.*, to the end\n[\s\S]*Model: secret-model\. Time: \d+ s\. Use: 12k tokens[\s\S]*Use: not reported by the host/);
   assert.match(no(p, 'adopt', 'ORD-01', 'C03', '--by', 'Dana', '--words', 'x'), /C03 failed/);
   assert.match(no(p, 'adopt', 'ORD-01', 'C01'), /choosing is up to the person/);
   p.done();

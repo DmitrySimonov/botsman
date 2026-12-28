@@ -875,7 +875,8 @@ function approvalOf(t: Task): { last: Approval | null; current: boolean } {
   return { last, current: last.plan === planVersion(t) && last.task === taskVersion(t) };
 }
 const approvalGone = (t: Task) => { const { last } = approvalOf(t); return `${last!.by} approved another version on ${last!.at} (the ${last!.plan === planVersion(t) ? 'task' : 'plan'} changed since): show the change and ask again`; };
-const oneLine = (s: string) => s.replace(/\s+/g, ' ').replace(/"/g, "'").replace(/ · /g, ', ').trim().slice(0, 300);
+// Never shortens: this carries a person's words and the reasons of an evaluator.
+const oneLine = (s: string) => s.replace(/\s+/g, ' ').replace(/"/g, "'").replace(/ · /g, ', ').trim();
 
 function cmdApprove(ctx: Ctx, t: Task): number {
   const by = optVal('--by'), words = optVal('--words');
@@ -3498,7 +3499,7 @@ function evaluationPack(t: Task, r: Run): string {
   for (const c of eligible(r)) {
     o.push(`## ${label(c)}`, '', `- Commit \`${c.commit}\`, checked out in \`${treeOf(r, `check-${c.id}`)}\``, `- Diff: \`git diff ${r.baseline} ${c.commit}\``, `- Checks: ${c.checks!.map(x => `${x.name} ${x.pass ? 'pass' : 'fail'}`).join(', ')}`);
     if (r.metric) o.push(`- ${r.metric.name}: ${statText(r.metric, stat(c.samples))}`);
-    o.push(...c.rulings.map(x => `- Its own call (${x.architectural ? 'architectural' : 'local'}): ${x.text}`), ...c.notes.map(n => `- Look at: ${n}`), '', '```', gitDo(['diff', '--stat', r.baseline, c.commit!]).trim(), '```', '');
+    o.push(...c.rulings.map(x => `- Its own call (${x.architectural ? 'architectural' : 'local'}): ${x.text}`), ...c.notes.map(n => `- Look at: ${n}`), '', '```', gitDo(['diff', '--stat', r.baseline, c.commit!]).trimEnd(), '```', '');
   }
   const m = metricLines(r);
   if (m.length) o.push(`## ${r.metric!.name}`, '', `Median (lowest–highest) of ${r.settings.samples} runs, ${r.metric!.better} is better. When the ranges meet, the difference is not measurable and must not decide.`, '', `- Baseline: ${statText(r.metric!, stat(r.baseline_samples))}`, ...m.map(x => `- ${x}`), '');

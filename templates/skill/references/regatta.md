@@ -53,7 +53,7 @@ Below, `botsman` stands for `node tools/botsman/botsman.mts`. `botsman regatta s
 
 ## Run
 
-1. `botsman regatta <TASK> [--candidates N] [--focus "…"]`. It checks the gates and the approval, runs the shared checks on the baseline, and makes one worktree and branch per candidate. On a FAIL, fix the cause; do not route around it. `--focus` gives one candidate a direction and can be repeated, one for each. Use it when the person has directions in mind; without it the candidates find their own.
+1. `botsman regatta <TASK> [--candidates N] [--focus "…"]`. It checks the gates and the approval, runs the shared checks on the baseline, and makes one worktree and branch per candidate. On a FAIL, fix the cause; do not route around it. `--focus` gives one candidate a direction and can be repeated, one for each. Without it the candidates find their own, and with a small task they may well arrive at the same one. When the plan leaves clearly different ways, name them to the person and offer one for each candidate.
 2. For each candidate the script says to start:
    - `botsman regatta begin <TASK> <C> [--model M]` starts its clock and prints its card. It refuses more than config `regatta.parallel` at once.
    - Start a fresh `botsman-candidate` agent ([role](../../../../.claude/agents/botsman-candidate.md)) with **only** the path of its card. Use the model of `models.implementer` ([model selection](orchestration.md#model-selection)), and say in `--model` which one it was. Do not use a worktree feature of the host: the script made the worktree. Say nothing about the other candidates.
