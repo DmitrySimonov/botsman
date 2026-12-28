@@ -20,7 +20,7 @@ The same questions for each, in the same order, before you compare:
 
 - **Requirements.** Every criterion under "Yours to judge": does this code meet it? Read the code and its tests. A verdict needs a reason with a file and line.
 - **What is fixed.** Contracts, decided rules, scope. A breach is blocking.
-- **Correctness and security.** Failure paths, retries, concurrent calls, empty and extreme inputs, what must stay unchanged. The shared tests passed; look for what they do not cover. Try it in the candidate's copy when reading does not settle it, and leave the copy as you found it.
+- **Correctness and security.** Failure paths, retries, concurrent calls, empty and extreme inputs, what must stay unchanged. The shared tests passed; look for what they do not cover. Try it when reading does not settle it, always with the `regatta exec` command from the pack: it runs in the candidate's copy, with a database and a port of its own. A command you run directly could reach the person's own. Leave the copy as you found it.
 - **The checks.** Files under "Look at" can change what a check means. A loosened rule or a test that no longer tests is blocking.
 
 `blocking` is for a requirement not met, a broken contract or rule, a security or data error. Everything else is `minor`.

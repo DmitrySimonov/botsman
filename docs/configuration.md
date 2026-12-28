@@ -38,10 +38,10 @@
 | `regatta.resources` | `null` | What the checks share besides files (below). A Regatta does not start until this is set; `[]` says nothing is shared. |
 | `regatta.setup` | empty | Run in every new worktree, for example `npm ci`. Without it, Node finds the packages of the checkout around the worktree. |
 | `regatta.checks`, `regatta.check_timeout_s` | `{}`, `600` | Checks every candidate has to pass, name → command (`"lint": "npm run lint"`), and the limit for one command |
-| `regatta.protected` | `[]` | More files a candidate must not change: lint, type and test settings, benchmark data. The plan, the tasks, the decisions, the shared tests, `.botsman/`, the skill and the workflows always are, and so are existing `scripts` in a `package.json`. |
+| `regatta.protected` | `[]` | More files a candidate must not change: lint, type and test settings, benchmark data. Exact files or folders that are in git; patterns do not work, and the start refuses a path that would protect nothing. Always protected: the plan, the tasks, the decisions, the shared tests, `.botsman/`, the skill, the workflows, tests and test helpers that exist already (unless the plan names the file in `files`), and in a `package.json` the existing `scripts` and new ones npm runs by itself (`pre…`, `post…`, `prepare`). |
 | `regatta.samples` | `5` | Runs of the metric per candidate, after one that does not count |
 | `regatta.env`, `regatta.pass_env` | `{}`, `[]` | Fixed variables for the checks, and names of variables they may read from your shell |
-| `regatta.port_base` | `41000` | The first port of `{port}` |
+| `regatta.port_base` | `41000` | Where the ports of `{port}` begin. Each open run on a machine takes the next free block of 100. |
 | `github.issues`, `github.label`, `github.epic_prefix`, `github.state_prefix` | `false`, `botsman`, `epic:`, `state:` | The GitHub Issues mirror |
 | `small.plan`, `small.min_reviews`, `small.max_ac` | `false`, `1`, `3` | The short lane for `size: small` tasks: whether they need a plan, their review rounds, and the most AC one may have |
 | `claims.stale_days` | `7` | Days without a commit or pull request activity after which a claim is idle. `0` turns it off. |
@@ -95,7 +95,9 @@ A worktree gives each candidate its own files. The database, the cache, the port
 }
 ```
 
-- `{lane}` is a name for one candidate or for the checks, such as `ord_01_r1_c02`. `{slot}` is a small number. `{port}` to `{port+9}` are ports nobody else in the run gets; the script checks that they are free.
+- `{lane}` is a name for one candidate or for the checks, such as `ord_01_r1_c02_7f3a`. The last part differs between checkouts.
+- `{slot}` is a number from 1 up, never 0, for resources that are numbered, such as `redis://localhost/{slot}`. A second run that is open at the same time counts from 11. A standard Redis has 16 databases, so its `up` then fails and says so; use `{lane}` as a key prefix if you need more.
+- `{port}` to `{port+9}` are ports no other open run on this machine gets. The script checks that they are free.
 - `up` creates the resource empty, before a candidate starts and before each round of checks. `down` removes it, afterwards and also before `up`, so that something left by an interrupted run does not matter: write it so that it does not mind when there is nothing to remove. `setup` runs before `up`.
 - `exclusive` is for something that cannot be split. Candidates then run one at a time, and `up` resets it in between.
 

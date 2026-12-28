@@ -15,6 +15,9 @@ Versions follow semantic versioning. The format of the project files and of the 
 ### Changed
 - `uninstall` refuses while Regatta worktrees exist.
 
+### Fixed
+- In Codex projects, the links from the orchestration guide to the agent roles pointed to files that do not exist.
+
 To get it in a project: `npx botsman@latest init --update`. The config format is the same; missing keys take their defaults.
 
 ## 0.2.0 · 2026-12-22

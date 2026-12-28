@@ -678,6 +678,7 @@ test('init --agent codex installs the skill, TOML roles, the hook and AGENTS.md;
   const all = ['.agents/skills/botsman/SKILL.md', '.agents/skills/botsman/references/build.md', '.agents/skills/botsman/references/intake.md', '.agents/skills/botsman/references/regatta.md', '.codex/agents/botsman-planner.toml', '.codex/agents/botsman-candidate.toml', '.codex/agents/botsman-evaluator.toml', 'AGENTS.md', 'docs/delivery/README.md', 'docs/delivery/_templates/epic.md'].map(f => p.read(f)).join('\n').replace('<!-- /botsman -->', '');
   assert.doesNotMatch(all, /\.claude|CLAUDE\.md|Claude Code|[ `(]\/botsman /);
   assert.match(p.read('.agents/skills/botsman/references/build.md'), /\.codex\/agents\/botsman-implementer\.toml/);
+  for (const m of p.read('.agents/skills/botsman/references/orchestration.md').matchAll(/\]\(([^)#]*agents\/botsman-[^)#]+)/g)) assert.ok(p.has(join('.agents/skills/botsman/references', m[1])), m[1]);
   assert.match(p.read('.agents/skills/botsman/references/regatta.md'), /^# \$botsman regatta <TASK>[\s\S]*\.codex\/agents\/botsman-candidate\.toml/);
   const role = p.read('.codex/agents/botsman-reviewer.toml');
   assert.match(role, /^name = "botsman-reviewer"\ndescription = "Reviews one task's branch[^\n]*"\ndeveloper_instructions = '''\nYou review/m);

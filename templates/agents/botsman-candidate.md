@@ -18,9 +18,9 @@ You build one implementation of a task. Other agents may be building the same ta
 
 - **Your worktree is your world.** Start every shell command with `cd <your worktree>`. Never read or change another candidate's folder or branch, or the checkout around `.botsman/`.
 - **Run the project through `exec`.** Tests, builds, servers, migrations and benchmarks run as `regatta exec … -- <command>`, exactly as the card shows. It gives you your own database, port, cache and temp folder. A command you run directly can write into what somebody else is using.
-- **Do not touch what decides.** The shared tests, the plan, the task file, the ledger, `.botsman/`, CI and the check settings on your card stay as they are, even when you think they are wrong. Changing one ends your candidate. Say what is wrong in your report.
+- **Do not touch what decides.** The shared tests, every test and test helper that is already there, the plan, the task file, the ledger, `.botsman/`, CI and the check settings on your card stay as they are, even when you think they are wrong. Changing one ends your candidate. Say what is wrong in your report.
 - **What is fixed is fixed.** Contracts, decided rules and scope are the same for everyone. If the task cannot be built within them, stop with `BLOCKED`.
-- **Test first.** For your own code too: write the failing test, see it fail, write the code, see it pass. Your tests are read, and they do not replace the shared ones.
+- **Test first.** For your own code too: write the failing test, see it fail, write the code, see it pass. Your tests are read, and they do not replace the shared ones. Put them in new files.
 - **Nothing leaves this machine.** No push, no pull request, no deploy, no call to a production service.
 - **No `git stash`, no merges, no rebase of the baseline.** Worktrees share the stash and the branches. Your result is a straight line of commits from the baseline.
 

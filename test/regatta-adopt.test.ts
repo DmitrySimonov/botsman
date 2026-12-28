@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { race, manifest, edit, tree, inTree, good, ok, no, commits, candidate, decided, ADOPT, PLAN_FILE, RUN1 } from './regatta-helpers.ts';
+import { race, manifest, edit, tree, inTree, good, ok, no, commits, candidate, evaluate, fine, decided, ADOPT, PLAN_FILE, RUN1 } from './regatta-helpers.ts';
 import type { Project } from './helpers.ts';
 
 const subjects = (p: Project) => p.git('log', '--format=%s', `${manifest(p).baseline}..HEAD`).trim().split('\n').filter(Boolean);
@@ -152,7 +152,7 @@ cat
   q.run('regatta', ...ADOPT);
   q.git('reset', '-q', '--hard', manifest(q).adoption.from);
   q.write('src/double.mjs', 'my own idea\n');
-  assert.match(no(q, 'adopt', 'ORD-01', 'C02'), /these files are in C02 and also have your own changes here: src\/double\.mjs\. Nothing was overwritten/);
+  assert.match(no(q, 'adopt', 'ORD-01', 'C02'), /these files are in C02 and also have your own changes here, or git ignores them: src\/double\.mjs\. Nothing was overwritten/);
   assert.equal(q.read('src/double.mjs'), 'my own idea\n');
   rmSync(join(q.dir, 'src/double.mjs'));
   ok(q, 'adopt', 'ORD-01', 'C02');
@@ -178,6 +178,71 @@ test('an adoption that was cut off before the branch moved can be cancelled, and
   assert.equal(q.git('status', '--porcelain', '-uall').trim(), `M ${PLAN_FILE}`);
   assert.deepEqual([manifest(q).adoption, manifest(q).status], [null, 'passed']);
   ok(q, 'cancel', 'ORD-01');
+  q.done();
+});
+
+test('a cut-off fast-forward is cleaned up when the ledger was committed meanwhile, and when folders and files changed places', () => {
+  const { p, c02 } = decided();
+  bomb(p, 'post-merge'); p.run('regatta', ...ADOPT);
+  const m = manifest(p);
+  p.git('reset', '-q', '--hard', m.adoption.from);
+  p.write('src/double.mjs', p.git('show', `${m.adoption.result}:src/double.mjs`).slice(0, 10)); rmSync(join(p.dir, 'src/orders.mjs'));
+  p.run('ledger', 'ORD-01', '--add', 'a note'); p.git('commit', '-q', '-m', 'ledger', '--', PLAN_FILE);
+  ok(p, ...ADOPT);
+  adopted(p, c02, [...TWO, 'ledger']);
+  p.done();
+
+  // src/util/ becomes a file, src/flat becomes a folder
+  const q = race();
+  q.write('src/util/a.mjs', 'export const a = 1;\n'); q.write('src/flat', 'flat\n'); q.commit('more files');
+  ok(q, 'ORD-01'); ok(q, 'begin', 'ORD-01', 'C02');
+  inTree(q, 'c02', 'rm', '-q', '-r', 'src/util', 'src/flat');
+  const sha = commits(q, 'c02', { ...good(), 'src/util': 'one file now\n', 'src/flat/b.mjs': 'export const b = 2;\n' });
+  ok(q, 'submit', 'ORD-01', 'C02', '--commit', sha); ok(q, 'submit', 'ORD-01', 'C01', '--failed', 'none');
+  ok(q, 'verify', 'ORD-01');
+  evaluate(q, { candidates: { C02: fine() }, outcome: 'WINNER', recommended: 'C02', why: 'the only one' });
+  bomb(q, 'post-merge'); q.run('regatta', ...ADOPT);
+  const at = manifest(q).adoption;
+  q.git('reset', '-q', '--mixed', at.from);   // every file of the result is there, and the branch did not move
+  assert.equal(q.read('src/util'), 'one file now\n');
+  q.write('src/flat/mine.txt', 'my own file\n');
+  assert.match(no(q, ...ADOPT), /your own changes here, or git ignores them: src\/flat\. Nothing was overwritten/);
+  rmSync(join(q.dir, 'src/flat/mine.txt'));
+  ok(q, ...ADOPT);
+  assert.deepEqual([q.git('log', '-1', '--format=%s').trim(), q.read('src/flat/b.mjs'), q.git('status', '--porcelain').trim()], ['ORD-01 step 2: c02', 'export const b = 2;\n', `M ${PLAN_FILE}`]);
+  q.done();
+});
+
+test('adopt never overwrites a file git ignores', () => {
+  const { p, c02 } = decided();
+  p.write('.git/info/exclude', 'src/double.mjs\n');
+  p.write('src/double.mjs', 'the only copy of my notes\n');
+  assert.match(no(p, ...ADOPT), /git ignores them: src\/double\.mjs\. Nothing was overwritten/);
+  assert.equal(p.read('src/double.mjs'), 'the only copy of my notes\n');
+  rmSync(join(p.dir, 'src/double.mjs'));
+  ok(p, ...ADOPT);
+  adopted(p, c02);
+  p.done();
+});
+
+test('worktrees git did not finish are made again; a copy without its .git file never means the checkout around it', () => {
+  const { p, c02 } = decided();
+  // what a killed "git worktree add" leaves: locked, and here also without its folder
+  const half = (q: Project, name: string, ...a: string[]) => { q.git('worktree', 'add', '-q', '--lock', ...a); if (name) rmSync(tree(q, name), { recursive: true, force: true }); };
+  half(p, 'adopt', '--detach', tree(p, 'adopt'), 'HEAD');
+  ok(p, ...ADOPT);
+  adopted(p, c02);
+  p.done();
+
+  const q = race();
+  ok(q, 'ORD-01');
+  q.git('worktree', 'remove', '--force', tree(q, 'c02')); rmSync(join(q.dir, RUN1, 'ready/c02'));
+  half(q, '', tree(q, 'c02'), 'regatta/ORD-01/r1/c02');
+  rmSync(join(tree(q, 'c02'), 'src'), { recursive: true });
+  ok(q, 'resume', 'ORD-01');
+  assert.equal(inTree(q, 'c02', 'status', '--porcelain'), '');
+  assert.ok(existsSync(join(tree(q, 'c02'), 'src/orders.mjs')));
+  assert.doesNotMatch(q.git('worktree', 'list', '--porcelain'), /locked/);
   q.done();
 });
 
@@ -272,7 +337,7 @@ test('cancel keeps the results; clean lists first and never removes uncommitted 
   assert.ok(p.has('tools/botsman/botsman.mts'));
 
   const listed = ok(p, 'clean', 'ORD-01');
-  assert.match(listed, /This would clean up[\s\S]*worktrees\/c01[\s\S]*delete branch regatta\/ORD-01\/r1\/c01[\s\S]*kept: .*c02 has work that is not committed: idea\.txt[\s\S]*kept: .*c03 has commits that were never submitted[\s\S]*--yes/);
+  assert.match(listed, /This would clean up[\s\S]*worktrees\/c01[\s\S]*delete branch regatta\/ORD-01\/r1\/c01[\s\S]*kept: .*c02 has work that is not committed: idea\.txt[\s\S]*kept: C03 of r1 has commits that were never submitted[\s\S]*--yes/);
   assert.ok(existsSync(tree(p, 'c01')));
   ok(p, 'clean', 'ORD-01', '--yes');
   assert.deepEqual(['c01', 'c02', 'c03', 'c04', 'check-base'].map(c => existsSync(tree(p, c))), [false, true, true, false, false]);

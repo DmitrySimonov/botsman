@@ -61,12 +61,12 @@ The skill calls these in order. `regatta status` always names the next one.
 |---|---|
 | `regatta <TASK> [--candidates N] [--focus "…"]` | Checks the gates, the recorded yes and the shared resources; runs the checks on the baseline and compares them with what the plan expects; makes a worktree and a branch per candidate. `--focus` gives one candidate a direction and can be repeated. |
 | `regatta begin <TASK> <C> [--model M] [--again]` | Starts the clock of one candidate. `--again` restarts one whose agent was lost, once. |
-| `regatta exec <TASK> <C> -- <command>` | Runs a command in the candidate's worktree, with its own database, port, cache and temp folder, until its time is over |
-| `regatta submit <TASK> <C> --commit SHA [--report FILE] [--usage "…"]` | Takes a result. `--timed-out` or `--failed "why"` settles a candidate without one. |
+| `regatta exec <TASK> <C> -- <command>` | Runs a command in the candidate's worktree, with its own database, port, cache and temp folder, until its time is over. For a candidate that passed the checks: in its clean copy, with the resources of the checks. |
+| `regatta submit <TASK> <C> --commit SHA [--report FILE] [--usage "…"]` | Takes a result. After its time is over, the newest commit made in time counts. `--timed-out` or `--failed "why"` settles a candidate without one. |
 | `regatta verify <TASK>` | Checks every submitted commit in a clean copy, one after another, then takes the measurements |
 | `regatta evaluate <TASK> --file FILE` | Records the evaluator's comparison and writes the report. It refuses a winner that did not pass. |
 | `regatta adopt <TASK> <C> --by "<name>" --words "…"` | Moves the task branch to the chosen commits in one step. After an interruption, run it again: it never picks a commit twice. |
-| `regatta status <TASK>` · `regatta resume <TASK>` · `regatta cancel <TASK>` | Where it stands; put back what is missing and go on; stop and keep the results |
+| `regatta status <TASK>` · `regatta resume <TASK>` · `regatta cancel <TASK>` | Where it stands; put back what is missing, finish what a cut-off command left undone and go on; stop and keep the results |
 | `regatta clean <TASK> [--yes] [--force]` | Lists, then removes, worktrees and branches of finished runs. Work that is not committed is never removed; commits that were never submitted only with `--force`. |
 
 A run is in `.botsman/work/<TASK>/regatta/r1/`: `manifest.json`, `report.md`, `evaluation.json`, `candidates/`, `logs/`, `worktrees/`. It is local and not committed. Its start, its result and the choice are in the plan's ledger.

@@ -70,7 +70,7 @@ test('the Regatta section: every criterion is covered, every test says what the 
   // the example of the plan template is a comment, not a section
   p.write(PLAN_FILE, plan().replace(/## Regatta[\s\S]*(?=## Ledger)/, '<!-- only for regatta\n## Regatta\n- **Open:** x\n-->\n\n'));
   assert.equal(p.run('approve', 'ORD-01', '--by', 'Dana', '--words', 'yes').code, 0);
-  for (const m of [/orders\.mjs: say what it does on the baseline/, /old\.mjs: "baseline fails" needs the reason/, /none\.mjs: no such file/, /types: no command here and none in config/, /Metric.*must be/, /AC9 is not a criterion/, /unknown line "Hope"/, /no "- \*\*Open:/, /AC1, AC2: no Test or Check line proves it/]) assert.match(r, m);
+  for (const m of [/orders\.mjs: say what it does on the baseline/, /old\.mjs: "baseline fails" needs the reason/, /none\.mjs is not in the last commit/, /types: no command here and none in config/, /Metric.*must be/, /AC9 is not a criterion/, /unknown line "Hope"/, /no "- \*\*Open:/, /AC1, AC2: no Test or Check line proves it/]) assert.match(r, m);
   assert.equal(existsSync(join(p.dir, RUN1)), false);
   p.done();
 });
@@ -159,9 +159,11 @@ test('each command runs with its own database, port, cache and temp folder, and 
   const run = (...a: string[]) => { const r = spawnSync(process.execPath, ['tools/botsman/botsman.mts', 'regatta', ...a], { cwd: p.dir, env, encoding: 'utf8' }); return { code: r.status, out: r.stdout, err: r.stderr }; };
   const start = run('ORD-01');
   assert.equal(start.code, 0, start.out + start.err);
-  const logged = p.read(`${RUN1}/logs/base-env.log`);
+  const logged = p.read(`${RUN1}/logs/base-${String(manifest(p).checks.findIndex((x: any) => x.name === 'env') + 1).padStart(2, '0')}-env.log`);
   const seen = JSON.parse(logged.split('\n')[1]);
-  assert.deepEqual([seen.DATABASE_URL, seen.PORT, seen.ADMIN_PORT, seen.MODE, seen.AWS_SECRET], ['db://ord_01_r1_check', '45100', '45101', 'test', undefined]);
+  const port = (nth: number) => 45100 + (manifest(p).settings.slot_base + 1 + nth) * 10;   // the first block that is free on this machine
+  assert.match(seen.DATABASE_URL, /^db:\/\/ord_01_r1_check_[0-9a-f]{4}$/);
+  assert.deepEqual([seen.PORT, seen.ADMIN_PORT, seen.MODE, seen.AWS_SECRET], [String(port(0)), String(port(0) + 1), 'test', undefined]);
   assert.equal(seen.SHOP_TOKEN, '[SHOP_TOKEN]', 'the value of a passed variable never reaches a log');
   assert.doesNotMatch(p.read(`${RUN1}/manifest.json`), /secret-value-1|production/);
   assert.notEqual(seen.TMPDIR, process.env.TMPDIR);
@@ -171,18 +173,19 @@ test('each command runs with its own database, port, cache and temp folder, and 
   const of = (c: string) => JSON.parse(run('exec', 'ORD-01', c, '--', 'node', '-e', 'console.log(JSON.stringify({ ...process.env, cwd: process.cwd() }))').out);
   const a = of('C01'), b = of('C02');
   for (const k of ['DATABASE_URL', 'PORT', 'ADMIN_PORT', 'TMPDIR', 'XDG_CACHE_HOME', 'cwd']) assert.notEqual(a[k], b[k], k);
-  assert.deepEqual([a.DATABASE_URL, a.PORT, b.PORT, a.AWS_SECRET], ['db://ord_01_r1_c01', '45110', '45120', undefined]);
+  assert.match(a.DATABASE_URL, /^db:\/\/ord_01_r1_c01_/);
+  assert.deepEqual([a.PORT, b.PORT, a.AWS_SECRET], [String(port(1)), String(port(2)), undefined]);
   // from inside the worktree the command still finds the run
   const inside = spawnSync(process.execPath, ['tools/botsman/botsman.mts', 'regatta', 'exec', 'ORD-01', 'C01', '--', 'pwd; exit 3'], { cwd: tree(p, 'c01'), env, encoding: 'utf8' });
   assert.deepEqual([inside.status, inside.stdout.trim().endsWith('worktrees/c01')], [3, true]);
   run('submit', 'ORD-01', 'C01', '--commit', commits(p, 'c01', good())); run('submit', 'ORD-01', 'C02', '--failed', 'gave up');
   // each time removed before it is created, so that leftovers of a killed run do not matter
-  assert.equal(p.read('.botsman/work/log').trim().split('\n').map(l => l.replace('ord_01_r1_', '')).join(', '), 'down check, up check, down check, down c01, up c01, down c02, up c02, down c01, down c02');
+  assert.equal(p.read('.botsman/work/log').trim().split('\n').map(l => l.replace(/ord_01_r1_(\w+)_[0-9a-f]{4}/, '$1')).join(', '), 'down check, up check, down check, down c01, up c01, down c02, up c02, down c01, down c02');
 
   // something else answers on the port: nobody is blamed for it
-  const other = createServer().listen(45100, '127.0.0.1'); await new Promise(r => other.on('listening', r));
+  const other = createServer().listen(port(0), '127.0.0.1'); await new Promise(r => other.on('listening', r));
   const busy = await new Promise<string>(done => import('node:child_process').then(({ execFile }) => execFile(process.execPath, ['tools/botsman/botsman.mts', 'regatta', 'verify', 'ORD-01'], { cwd: p.dir, env }, (_e, o, x) => done(o + x))));
-  assert.match(busy, /port 45100 is in use/);
+  assert.match(busy, new RegExp(`port ${port(0)} is in use`));
   assert.equal(manifest(p).candidates[0].status, 'evaluating');
   other.close();
   assert.equal(run('verify', 'ORD-01').code, 0);
