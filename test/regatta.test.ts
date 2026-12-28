@@ -327,6 +327,11 @@ console.log('warming up'); console.log((existsSync('src/ms') ? Number(readFileSy
 
 test('a check that hangs is stopped with everything it started, also when the script itself is killed', async () => {
   const p = race({ config: c => { c.regatta.check_timeout_s = 1; c.regatta.checks.slow = 'node scripts/slow.mjs'; } });
+  // a baseline that hangs is not a baseline that fails as expected
+  const h = race({ config: c => { c.regatta.check_timeout_s = 1; } });
+  h.write('test/shared/orders.mjs', "console.error('place is missing'); setTimeout(() => {}, 60000);\n"); h.commit('hangs');
+  assert.match(no(h, 'ORD-01'), /orders\.mjs ran out of time on the baseline \(1 s, config regatta\.check_timeout_s\)/);
+  h.done();
   p.write('scripts/slow.mjs', `import { existsSync, writeFileSync } from 'node:fs'; import { spawn } from 'node:child_process';
 if (existsSync('src/hang')) { const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' }); writeFileSync(process.env.PIDS, String(c.pid)); setInterval(() => {}, 1000); }\n`);
   p.config(c => { c.regatta.env = { PIDS: join(p.dir, '.botsman/work/pid') }; });

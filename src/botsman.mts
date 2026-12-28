@@ -3271,7 +3271,7 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   if (d.tracked.length) no.push(`changes that are not committed: ${d.tracked.join(', ')}. The candidates start from a commit and would not see them`);
   if (d.untracked.length) notes.push(`files git does not know, which the candidates will not see: ${d.untracked.join(', ')}`);
   if (!R.protected.length) notes.push('config regatta.protected is empty: a candidate that loosens a lint, type or test setting is only pointed out to the evaluator, not refused');
-  for (const m of new Set(notes)) console.log(`⚠ ${m}`);
+  for (const m of new Set(notes)) if (!no.includes(m)) console.log(`⚠ ${m}`);
   if (no.length) { for (const m of new Set(no)) console.log(`✖ ${m}`); console.log(`\nregatta ${t.id}: not started`); return 1; }
   if (old) {
     if (old.status === 'pending') { old.status = 'cancelled'; for (const c of old.candidates) c.status = 'cancelled'; saveRun(old); console.log(`${old.run} never got to a candidate: it is cancelled, and this run replaces it`); }
@@ -3318,7 +3318,8 @@ async function continueStart(t: Task, r: Run): Promise<number> {
       console.log(`  ${c.name}: ${got.pass ? 'passes' : got.timed_out ? 'runs out of time' : 'fails'} on the baseline (the plan says it ${c.baseline})`);
       if (c.baseline === 'passes' && !got.pass) wrong.push(`${c.name} should pass on the baseline and ${got.timed_out ? 'runs out of time' : 'fails'}: either the branch is broken, or the plan should say "baseline fails" and why (${got.log})`);
       if (c.baseline === 'fails' && got.pass) wrong.push(`${c.name} should fail on the baseline and passes: it does not prove what the task adds`);
-      if (c.baseline === 'fails' && !got.pass && (got.timed_out || !output.get(c.name)!.toLowerCase().includes(c.reason.toLowerCase()))) wrong.push(`${c.name} fails on the baseline for another reason: "${c.reason}" is not in its output (${got.log})`);
+      if (c.baseline === 'fails' && got.timed_out) wrong.push(`${c.name} ran out of time on the baseline (${r.settings.check_timeout_s} s, config regatta.check_timeout_s), so nobody knows whether it fails for the expected reason (${got.log})`);
+      if (c.baseline === 'fails' && !got.pass && !got.timed_out && !output.get(c.name)!.toLowerCase().includes(c.reason.toLowerCase())) wrong.push(`${c.name} fails on the baseline for another reason: "${c.reason}" is not in its output (${got.log})`);
     }
     r.baseline_checks = results;
     if (wrong.length) {
