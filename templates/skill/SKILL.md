@@ -22,6 +22,7 @@ For intake, task work and agent dispatch, read [orchestration.md](references/orc
 | `/botsman add [EPIC] <title>` | [references/work.md](references/work.md#add-epic-title) |
 | `/botsman next [area]` · `take <TASK> [--take-over]` · `done <TASK>` | [references/work.md](references/work.md) |
 | `/botsman build <TASK>` | [references/build.md](references/build.md) |
+| `/botsman regatta <TASK> [--candidates N]` · `regatta status` · `resume` · `adopt <TASK> <C>` · `cancel` · `clean` (several candidates for one task; only when the person asks for it or agrees) | [references/regatta.md](references/regatta.md) |
 | `/botsman verify <EPIC> [--gaps]` | [references/verify.md](references/verify.md) |
 | `/botsman decide <ID>` | [references/decide.md](references/decide.md) |
 | `/botsman ask` · `/botsman answer <Q>` | [references/questions.md](references/questions.md) |
@@ -45,6 +46,8 @@ With no command, or a request in plain words, pick the command that fits and say
 | `add [EPIC] "Title" [--size small]` | One new task from the template with the next free ID |
 | `epic add "Title" [--prefix] [--depends-on] [--groups] [--modules]` | One new epic from the template with the next free epic ID |
 | `brief <TASK\|EPIC>` · `review-pack <TASK>` · `pr-body <TASK>` | Files the agents read (`.botsman/work/<ID>/`), and the PR body |
+| `approve <TASK> --by "<name>" --words "<what they said>"` | Records the person's yes to this version of the plan. Only after they gave it |
+| `regatta <TASK>` · `regatta <begin\|submit\|verify\|evaluate\|status\|resume\|adopt\|cancel\|clean> <TASK> …` | The deterministic half of a Regatta: baseline, worktrees, checks, report, adoption |
 | `ledger <TASK> …` | The build ledger and its rulings (in the plan file) |
 | `conflicts [TASK]` | Files and modules shared with work in flight |
 | `next-id` · `reserve` · `stage-list` · `stage-apply` | IDs and staging for parallel breakdown |
@@ -53,7 +56,7 @@ With no command, or a request in plain words, pick the command that fits and say
 | `init` · `uninstall` · `version` | Set botsman up in a project or update it (`npx botsman@latest init [--update]`), take it out again, print the script version. Run them only when the person asks. |
 | `sync linear` · `sync github` | Reserved for the repository's mirrors (Linear, GitHub Issues). Agents must never run them without `--dry-run`. The separate `/botsman sync` command reconciles local docs. |
 
-`check`, `next`, `show`, `epic`, `gate`, `conflicts`, `add`, `inbox`, `intake`, `criteria`, `evidence` and `board` take `--json` (each output carries `schema`); `botsman json` prints every task with its computed state. Use them when you need a value, not a summary.
+`check`, `next`, `show`, `epic`, `gate`, `conflicts`, `add`, `inbox`, `intake`, `criteria`, `evidence`, `board` and `regatta status` take `--json` (each output carries `schema`); `botsman json` prints every task with its computed state. Use them when you need a value, not a summary.
 
 Settings are in `.botsman/config.json` (committed). A key that is missing means its default, and every gate is on by default. `botsman config` prints the merged settings, including the model for each agent role.
 
@@ -62,7 +65,7 @@ Settings are in `.botsman/config.json` (committed). A key that is missing means 
 These hold in every command. A person can lift one for one step by saying so in plain words; you never lift one yourself.
 
 1. **No breakdown without a discussion.** `botsman gate breakdown <EPIC>` must pass.
-2. **No code without an approved plan.** `botsman gate plan <TASK>` passes and the person said yes to the plan. A task with `size: small` needs no plan when the gate says so; its size is set in the task file with the person's yes, never chosen mid-task to skip a step.
+2. **No code without an approved plan.** `botsman gate plan <TASK>` passes and the person said yes to the plan, in the version that is there now (`botsman approve` records it). A committed plan is not an approved one. A task with `size: small` needs no plan when the gate says so; its size is set in the task file with the person's yes, never chosen mid-task to skip a step.
 3. **No "done" without evidence.** Every AC has evidence its verify method accepts, and you ran the command that produced it in this session and read its output. `botsman gate done <TASK>` passes.
 4. **Only decided decisions are a spec.** Proposed and open ones never lead to tables, queues, services or packages. A decision that looks wrong is raised, never worked around.
 5. **IDs are never reused and never guessed.** Use `botsman next-id`, and `botsman reserve` whenever more than one agent writes.

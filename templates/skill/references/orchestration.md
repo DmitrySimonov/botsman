@@ -22,6 +22,7 @@ The main session tracks scope, records the user's approvals, assigns work and ma
 | Architecture consultation | Send a specific unresolved architecture question to a read-only [botsman-specialist](../../../agents/botsman-specialist.md) using the table below. Fold its evidence into the plan. |
 | Approved build and fixes | One [botsman-implementer](../../../agents/botsman-implementer.md) owns code, tests, the [refactor pass](build.md#refactor), AC evidence and fixes. |
 | Each review round | Start a fresh [botsman-reviewer](../../../agents/botsman-reviewer.md) with the full diff and a regenerated review pack. A specialist consultation doesn't count as a review. |
+| Competing candidates | Only in a [Regatta](regatta.md): [botsman-candidate](../../../agents/botsman-candidate.md) agents, each in its own worktree, and one [botsman-evaluator](../../../agents/botsman-evaluator.md). Neither writes to the task branch. |
 | Merged epic | Use [botsman-verifier](../../../agents/botsman-verifier.md) on the base for [epic verification](verify.md). It writes only the verification report. |
 
 ### Choose the specialist focus
@@ -46,8 +47,8 @@ Read `botsman config models` before dispatch. Respect explicit overrides and kee
 | Assignment | Model key |
 |---|---|
 | Coordination and planning | `orchestrator`, `planner` |
-| Implementation, tests, refactoring, fixes and verification | `implementer`, `verifier` |
-| First review and any review after round two | `reviewer` |
+| Implementation, tests, refactoring, fixes and verification, and every Regatta candidate | `implementer`, `verifier` |
+| First review and any review after round two, and the Regatta evaluation | `reviewer` |
 | Independent second review | `second_reviewer` |
 | Unresolved architecture question | `specialist` |
 

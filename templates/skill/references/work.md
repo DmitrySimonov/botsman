@@ -31,7 +31,7 @@ Run `botsman next [area]` and present the result. Do not re-rank by hand. When i
    - Steps of a few minutes each, test first: write the failing test, run it and see it fail, write the code, run it and see it pass, commit. Each step heading names the AC it proves: `### Step 2 · AC1, AC3 · Guard outside calls`. Every AC is proved by some step.
    - If the task publishes a contract, the contract is step 1.
    - Exact paths, exact commands, and the result each command should give.
-6. **Plan gate.** `botsman gate plan <TASK>`: every must-apply decision answered, every AC in a step, files listed, and file overlap with work in flight (`botsman conflicts`). Talk overlaps through with the person (someone else's branch changes the same file). Then show the plan and wait for a yes. Commit the approved plan. Push only when authorized.
+6. **Plan gate.** `botsman gate plan <TASK>`: every must-apply decision answered, every AC in a step, files listed, and file overlap with work in flight (`botsman conflicts`). Talk overlaps through with the person (someone else's branch changes the same file). Then show the plan and wait for a yes. Record it for this version: `botsman approve <TASK> --by "<name>" --words "<what they said>"`. Commit the approved plan. A later change to the plan or the task text needs a new yes. Push only when authorized.
 
 After the claim and plan approval, a person can write code by hand or run `/botsman build <TASK>` ([build.md](build.md)) for an agent build.
 

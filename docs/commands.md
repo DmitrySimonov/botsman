@@ -16,6 +16,8 @@ In Codex, read `/botsman` as `$botsman`.
 | `/botsman add [EPIC] <title>` | Adds one task outside a breakdown: a bug, a chore, a follow-up |
 | `/botsman next [area]` · `take <TASK> [--take-over]` · `done <TASK>` | The work loop |
 | `/botsman build <TASK>` | Runs the implementer and the reviewers on an approved plan |
+| `/botsman regatta <TASK> [--candidates N]` | Several agents build the same approved task from the same commit. Every result gets the same checks, and you choose one or none. |
+| `/botsman regatta status` · `resume` · `adopt <TASK> <C>` · `cancel` · `clean` | Where a run stands, going on after an interruption, taking a candidate, stopping, removing worktrees |
 | `/botsman verify <EPIC>` | Checks a finished epic against its exit criteria |
 | `/botsman decide <ID>` | Records or changes a decision and carries it to the tasks |
 | `/botsman ask` · `answer <Q>` | Open questions |
@@ -36,15 +38,35 @@ In Codex, read `/botsman` as `$botsman`.
 | `add [EPIC] "Title" [--kind] [--area] [--size] [--touches] [--blocked-by]` | One new task from the template, with the next free ID |
 | `gate <breakdown\|take\|plan\|done> <ID>` | The gate before each step; exits 1 on a failure. `gate take <TASK> --take-over` passes a task someone else holds. |
 | `brief <TASK\|EPIC>` · `review-pack <TASK>` · `pr-body <TASK>` | The files agents read, and the pull request body |
+| `approve <TASK> --by "<name>" --words "<what they said>"` | Records a person's yes to this version of the plan. A later change to the plan or the task text makes it out of date. |
 | `ledger <TASK> [--add … \| --ruling … \| --promote Rn --to ID]` | The build ledger in the plan file |
 | `conflicts [TASK]` · `affected <DECISION>` | Files shared with work in flight; tasks a decision touches |
 | `next-id` · `reserve` · `stage-list` · `stage-apply` | IDs and staging for parallel breakdown |
 | `standup [--since 24h]` · `generate` | The daily summary; local BOARD, ROADMAP, COVERAGE and decisions index |
 | `board [--serve [--port N]]` · `inbox [who]` | The board as one HTML page (or served on this machine); what waits on a person |
 | `evidence <EPIC\|TASK> [--run]` | The test files behind finished work; `--run` runs them again |
+| `regatta …` | The script's half of a Regatta (below) |
 | `config [key]` · `json` · `session-start` | Merged settings, every task with its computed state as JSON, the hook's output |
 | `sync linear [--dry-run]` · `sync github [--dry-run]` | The one-way mirrors to Linear and to GitHub Issues |
 
 `BOTSMAN_NO_GH=1` skips reading pull requests from GitHub.
 
-`check`, `next`, `show`, `epic`, `gate`, `conflicts`, `add`, `inbox`, `evidence` and `board` take `--json`. Every JSON output carries `"schema": 1`, the same number as `version` in the config; a change that breaks either one raises it.
+`check`, `next`, `show`, `epic`, `gate`, `conflicts`, `add`, `inbox`, `evidence`, `board` and `regatta status` take `--json`. Every JSON output carries `"schema": 1`, the same number as `version` in the config; a change that breaks either one raises it.
+
+## The steps of a Regatta
+
+The skill calls these in order. `regatta status` always names the next one.
+
+| Command | Does |
+|---|---|
+| `regatta <TASK> [--candidates N] [--focus "…"]` | Checks the gates, the recorded yes and the shared resources; runs the checks on the baseline and compares them with what the plan expects; makes a worktree and a branch per candidate. `--focus` gives one candidate a direction and can be repeated. |
+| `regatta begin <TASK> <C> [--model M] [--again]` | Starts the clock of one candidate. `--again` restarts one whose agent was lost, once. |
+| `regatta exec <TASK> <C> -- <command>` | Runs a command in the candidate's worktree, with its own database, port, cache and temp folder, until its time is over |
+| `regatta submit <TASK> <C> --commit SHA [--report FILE] [--usage "…"]` | Takes a result. `--timed-out` or `--failed "why"` settles a candidate without one. |
+| `regatta verify <TASK>` | Checks every submitted commit in a clean copy, one after another, then takes the measurements |
+| `regatta evaluate <TASK> --file FILE` | Records the evaluator's comparison and writes the report. It refuses a winner that did not pass. |
+| `regatta adopt <TASK> <C> --by "<name>" --words "…"` | Moves the task branch to the chosen commits in one step. After an interruption, run it again: it never picks a commit twice. |
+| `regatta status <TASK>` · `regatta resume <TASK>` · `regatta cancel <TASK>` | Where it stands; put back what is missing and go on; stop and keep the results |
+| `regatta clean <TASK> [--yes] [--force]` | Lists, then removes, worktrees and branches of finished runs. Work that is not committed is never removed; commits that were never submitted only with `--force`. |
+
+A run is in `.botsman/work/<TASK>/regatta/r1/`: `manifest.json`, `report.md`, `evaluation.json`, `candidates/`, `logs/`, `worktrees/`. It is local and not committed. Its start, its result and the choice are in the plan's ledger.

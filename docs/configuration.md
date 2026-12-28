@@ -32,6 +32,16 @@
 | `build.review_rounds`, `build.fix_attempts`, `build.min_reviews` | `3`, `2`, `2` | Limits of the build loop, and the review rounds a build needs |
 | `build.mode` | `pod` | Who implements in `/botsman build`: `pod` (an implementer agent) or `inline` (the main session). Reviews are always fresh agents. |
 | `verify.test_command`, `verify.timeout_s` | empty, `600` | How `evidence --run` runs one test file again, with `{file}`: `"npm test -- {file}"` |
+| `regatta.enabled` | `true` | Turns `/botsman regatta` off for the project. It never runs unless someone asks for it. |
+| `regatta.candidates`, `regatta.parallel`, `regatta.max_candidates` | `3`, `2`, `5` | How many candidates, how many at once, and the most a run may have |
+| `regatta.timeout_s` | `1800` | The time of one candidate |
+| `regatta.resources` | `null` | What the checks share besides files (below). A Regatta does not start until this is set; `[]` says nothing is shared. |
+| `regatta.setup` | empty | Run in every new worktree, for example `npm ci`. Without it, Node finds the packages of the checkout around the worktree. |
+| `regatta.checks`, `regatta.check_timeout_s` | `{}`, `600` | Checks every candidate has to pass, name → command (`"lint": "npm run lint"`), and the limit for one command |
+| `regatta.protected` | `[]` | More files a candidate must not change: lint, type and test settings, benchmark data. The plan, the tasks, the decisions, the shared tests, `.botsman/`, the skill and the workflows always are, and so are existing `scripts` in a `package.json`. |
+| `regatta.samples` | `5` | Runs of the metric per candidate, after one that does not count |
+| `regatta.env`, `regatta.pass_env` | `{}`, `[]` | Fixed variables for the checks, and names of variables they may read from your shell |
+| `regatta.port_base` | `41000` | The first port of `{port}` |
 | `github.issues`, `github.label`, `github.epic_prefix`, `github.state_prefix` | `false`, `botsman`, `epic:`, `state:` | The GitHub Issues mirror |
 | `small.plan`, `small.min_reviews`, `small.max_ac` | `false`, `1`, `3` | The short lane for `size: small` tasks: whether they need a plan, their review rounds, and the most AC one may have |
 | `claims.stale_days` | `7` | Days without a commit or pull request activity after which a claim is idle. `0` turns it off. |
@@ -67,6 +77,33 @@ An epic lists the groups it delivers in `criteria_groups`; a task lists its crit
 ## Models
 
 Each role's model is a config key. `inherit` means the model of the session that starts the agent. The role files in `.claude/agents/` also say `model: inherit`; put a model name there to pin a role.
+
+## What the checks of a Regatta share
+
+A worktree gives each candidate its own files. The database, the cache, the ports and the environment are still the same ones, so one candidate could break or help another. `regatta.resources` names them:
+
+```json
+"regatta": {
+  "setup": "npm ci",
+  "checks": { "lint": "npm run lint", "types": "npm run typecheck" },
+  "resources": [
+    { "name": "database", "env": { "DATABASE_URL": "postgres://localhost/shop_{lane}" },
+      "up": "createdb shop_{lane}", "down": "dropdb --if-exists shop_{lane}" },
+    { "name": "web server", "env": { "PORT": "{port}", "ADMIN_PORT": "{port+1}" } },
+    { "name": "payment sandbox", "exclusive": true, "up": "npm run sandbox:reset" }
+  ]
+}
+```
+
+- `{lane}` is a name for one candidate or for the checks, such as `ord_01_r1_c02`. `{slot}` is a small number. `{port}` to `{port+9}` are ports nobody else in the run gets; the script checks that they are free.
+- `up` creates the resource empty, before a candidate starts and before each round of checks. `down` removes it, afterwards and also before `up`, so that something left by an interrupted run does not matter: write it so that it does not mind when there is nothing to remove. `setup` runs before `up`.
+- `exclusive` is for something that cannot be split. Candidates then run one at a time, and `up` resets it in between.
+
+The script refuses a resource that would be the same for everyone. It cannot know about one you do not list.
+
+Commands get a clean environment: `PATH`, `HOME`, the user, the language and the terminal from your shell, then `regatta.env`, the resources, and a `TMPDIR` and `XDG_CACHE_HOME` of their own. Everything else in your shell stays out, also a `DATABASE_URL` that points at production. Name what the checks need in `pass_env`; its values are blanked in the logs. `HOME` is shared, so tools still find files such as `~/.npmrc`; set `HOME` in `regatta.env` to change that.
+
+All checks run one at a time, in the same slot, with nothing else of the run alive, so every candidate is measured under the same conditions. A check that runs out of time is stopped with everything it started.
 
 ## The Linear mirror
 

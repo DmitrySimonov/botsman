@@ -53,7 +53,7 @@ Options of `init`: `--agent claude|codex|both` (default: the agents already set 
 | `.botsman/config.json` | The settings. Read it once and fill in what your project has. |
 | `tools/botsman/botsman.mts` | The script |
 | `.claude/skills/botsman/` | The skill: `SKILL.md` and its references |
-| `.claude/agents/botsman-*.md` | The agent roles: planner, specialist, implementer, reviewer, verifier |
+| `.claude/agents/botsman-*.md` | The agent roles: planner, specialist, implementer, reviewer, verifier, and candidate and evaluator for a Regatta |
 | `docs/delivery/` | `README.md` (the process and the file formats), `_templates/`, `epics/`, `questions/` |
 | `docs/decisions/<kind>/` | One folder per decision kind |
 | `.claude/settings.json` | One SessionStart hook: each session starts knowing the current task and what is ready |
