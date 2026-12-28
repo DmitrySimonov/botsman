@@ -87,10 +87,11 @@ test('a project in a folder of a larger repository: the same protection, checks 
   ok(p, 'ORD-01');
   assert.match(p.read(`${RUN1}/candidates/c01.md`), /The project is in `.*worktrees\/c01\/apps\/shop`[\s\S]*`\.\.\/\.\.\/\.github\/workflows\/`/);
   const at = (files: Record<string, string>) => Object.fromEntries(Object.entries(files).map(([f, x]) => [`apps/shop/${f}`, x]));
-  candidate(p, 'c01', at({ ...good('n * 3'), 'test/shared/orders.mjs': '\n' }));
-  candidate(p, 'c02', at(good()));
+  const pkg = (scripts: object) => JSON.stringify({ name: 'extra', scripts });
+  candidate(p, 'c01', { ...at({ ...good('n * 3'), 'test/shared/orders.mjs': '\n' }), 'packages/a/package.json': pkg({ postinstall: 'true' }) });
+  candidate(p, 'c02', { ...at(good()), 'packages/b/package.json': pkg({ build: 'true' }) });
   candidate(p, 'c03', { ...at(good()), '.github/workflows/ci.yml': 'on: never\n' });
-  assert.match(ok(p, 'verify', 'ORD-01'), /C01: FAIL.* test\/shared\/orders\.mjs[\s\S]*C03: FAIL.* \.\.\/\.\.\/\.github\/workflows\/ci\.yml/);
+  assert.match(ok(p, 'verify', 'ORD-01'), /C01: FAIL.* test\/shared\/orders\.mjs.*\.\.\/\.\.\/packages\/a\/package\.json postinstall[\s\S]*C03: FAIL.* \.\.\/\.\.\/\.github\/workflows\/ci\.yml/);
   assert.deepEqual(states(p), ['failed', 'passed', 'failed']);
   evaluate(p, { candidates: { C02: fine() }, outcome: 'WINNER', recommended: 'C02', why: 'the only one' });
   ok(p, ...ADOPT);
@@ -145,7 +146,7 @@ test('the evaluator tries things in the clean copy with resources of its own; a 
   run('verify', 'ORD-01');
   assert.match(manifest(p).candidates[1].reasons[0], /its last line is "token \[TOKEN_LONG\]", not a number/);
   assert.doesNotMatch(p.read(`${RUN1}/manifest.json`) + p.read(`${RUN1}/report.md`), /abcd/);
-  assert.match(p.read(`${RUN1}/evaluation-pack.md`), /regatta exec ORD-01 C01 -- <command>/);
+  assert.match(p.read(`${RUN1}/evaluation-pack.md`), /regatta exec ORD-01 r1\/C01 -- <command>/);
   p.write(`${RUN1}/log`, '');
   const [db, dir] = run('exec', 'ORD-01', 'C01', '--', 'echo $DB; pwd').trim().split('\n');
   assert.match(db, /^ord_01_r1_check_/);

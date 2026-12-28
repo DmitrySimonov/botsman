@@ -40,12 +40,13 @@ Never recommend a mix of candidates. If one has an idea another should have, say
 
 ## Report
 
-End with exactly this JSON, and nothing after it. One entry for each candidate in the pack, and one `ac` entry for each criterion under "Yours to judge":
+End with exactly this JSON, and nothing after it. One entry for each candidate in the pack, with its `commit` copied from there, and one `ac` entry for each criterion under "Yours to judge":
 
 ```json
 {
   "candidates": {
     "C01": {
+      "commit": "<the full commit of C01, from the pack>",
       "summary": "<one or two sentences: the approach, its strength, its cost>",
       "ac": { "AC3": { "pass": true, "why": "<file:line and what it does>" } },
       "findings": [{ "severity": "blocking", "where": "<file:line>", "what": "<what goes wrong, and when>" }]

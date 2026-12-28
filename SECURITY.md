@@ -19,7 +19,7 @@ botsman puts a script, a skill and a hook into your repository. This page says e
 
 - No telemetry, no analytics, no update check, no download of code at run time.
 - No dependencies to install, so no install scripts and no supply chain beyond Node, `git` and `gh`.
-- It does not read files outside the project, except through `git` and `gh`. While a Regatta command runs, its temp folder is in your system's temp folder, and is removed afterwards. Small notes in `botsman-slots-<user id>/` there say which ports an open run has taken; to see whether such a run is still open, the script reads the manifest of that run, also in another checkout.
+- It does not read files outside the project, except through `git` and `gh`. While a Regatta command runs, its temp folder is in your system's temp folder, and is removed afterwards. When the script itself is killed, that folder stays until your system clears its temp folder. Small notes in `/tmp/botsman-<user id>/`, a folder only you can read, say which ports and which exclusive resources an open run has taken; to see whether that still holds, the script reads the manifest of that run, also in another checkout.
 - It does not store credentials. `LINEAR_API_KEY` is read from the environment or from `.env`, and is never written anywhere.
 
 ## What it writes into a project

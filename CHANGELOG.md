@@ -9,6 +9,7 @@ Versions follow semantic versioning. The format of the project files and of the 
   - Shared tests say what they do on the baseline: fail for a named reason (new behaviour, a bug) or pass (a refactoring).
   - Databases, caches, ports and the environment of the checks are separated, not only the files. A run does not start until config `regatta.resources` says what the checks share.
   - `regatta adopt` can be interrupted at any point and run again without losing work or picking a commit twice.
+  - Nothing carries over by accident: commands, verdicts and ledger entries belong to one run and its commits, and the plan, the task, the recorded yes and the gates are checked again before a candidate starts and before one is adopted.
   - Two agent roles, `botsman-candidate` and `botsman-evaluator`, and the config section `regatta`.
 - **`approve`**: records a person's yes to one version of a plan, in the ledger. `gate plan` names it, and warns when the plan or the task text changed since. A plan without a recorded yes passes the gate as before.
 

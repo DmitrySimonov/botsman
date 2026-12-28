@@ -62,7 +62,8 @@ export function approve(p: Project) {
 }
 export const manifest = (p: Project, run = 'r1') => JSON.parse(readFileSync(join(p.dir, `.botsman/work/ORD-01/regatta/${run}/manifest.json`), 'utf8'));
 export const edit = (p: Project, change: (m: any) => void) => { const m = manifest(p); change(m); p.write(`${RUN1}/manifest.json`, JSON.stringify(m, null, 2)); };
-export const tree = (p: Project, c: string) => join(p.dir, RUN1, 'worktrees', c);
+/** "c01" in the first run, "r2/c01" in a later one. */
+export const tree = (p: Project, c: string) => { const [run, id] = c.includes('/') ? c.split('/') : ['r1', c]; return join(p.dir, '.botsman/work/ORD-01/regatta', run, 'worktrees', id); };
 export const inTree = (p: Project, c: string, ...a: string[]) => execFileSync('git', a, { cwd: tree(p, c), env: ENV, encoding: 'utf8' }).trim();
 export const good = (how = 'n * 2') => ({ 'src/orders.mjs': `export const version = 1;\nexport const place = n => ${how};\n` });
 
@@ -83,7 +84,9 @@ export function candidate(p: Project, c: string, ...steps: Record<string, string
   ok(p, 'submit', 'ORD-01', c, '--commit', sha);
   return sha;
 }
-export function evaluate(p: Project, e: object, expect = 0): string {
+/** The evaluator's answer. It names the commits it looked at, unless the test says otherwise. */
+export function evaluate(p: Project, e: any, expect = 0, run = 'r1'): string {
+  if (e?.candidates) for (const c of manifest(p, run).candidates) { const v = e.candidates[c.id.toUpperCase()]; if (v && !('commit' in v)) e = { ...e, candidates: { ...e.candidates, [c.id.toUpperCase()]: { ...v, commit: c.commit } } }; }
   p.write('.botsman/work/evaluation.json', JSON.stringify(e));
   const r = p.run('regatta', 'evaluate', 'ORD-01', '--file', '.botsman/work/evaluation.json');
   assert.equal(r.code, expect, r.out + r.err);

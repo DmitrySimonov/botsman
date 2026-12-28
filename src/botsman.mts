@@ -6,7 +6,7 @@
 // Everything project-specific comes from .botsman/config.json.
 // No dependencies: runs with `node <path>/botsman.mts <command>` on Node 22.18+.
 
-import { readFileSync, writeFileSync, readdirSync, existsSync, statSync, lstatSync, readlinkSync, mkdirSync, mkdtempSync, renameSync, rmSync, rmdirSync, cpSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, existsSync, statSync, lstatSync, readlinkSync, mkdirSync, mkdtempSync, renameSync, rmSync, rmdirSync, cpSync, utimesSync } from 'node:fs';
 import { join, basename, relative, resolve, dirname, sep, posix } from 'node:path';
 import { tmpdir, userInfo } from 'node:os';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -1459,7 +1459,7 @@ function gate(ctx: Ctx, stage: string, id: string): GateLine[] {
       u.length ? fail(`architectural rulings not promoted to a decision: ${u.map(r => 'R' + r.n).join(', ')}`) : ok('no unpromoted architectural rulings');
     }
     const reg = lastRun(id);
-    if (reg && isOpen(reg)) (reg.adoption ? fail : note)(reg.adoption ? `adopting ${reg.adoption.candidate.toUpperCase()} of regatta ${reg.run} was cut off: run "botsman regatta adopt ${id} ${reg.adoption.candidate.toUpperCase()}" again` : `regatta ${reg.run} is still open (${reg.status}): adopt a candidate or cancel it`);
+    if (reg && isOpen(reg)) (reg.adoption ? fail : note)(reg.adoption ? `adopting ${reg.adoption.candidate.toUpperCase()} of regatta ${reg.run} is not finished: run "botsman regatta adopt ${id} ${reg.run}/${reg.adoption.candidate.toUpperCase()}" again` : `regatta ${reg.run} is still open (${reg.status}): adopt a candidate or cancel it`);
     if (t.contract === 'pending') note('contract is pending: set "contract: merged" once the contract is on the base branch');
     return out;
   }
@@ -2895,11 +2895,14 @@ function regattaSpec(t: Task): RSpec {
     let run = '', path: string | null = null;
     if (key === 'test') {
       path = tidyPath(name);
+      if (Object.hasOwn(CFG.regatta.checks, name)) { no(`${name} is also the name of a check of the config (regatta.checks). Give the test file another name`); continue; }
       if (!CFG.verify.test_command.includes('{file}')) { no(`${name}: a Test line runs through config verify.test_command, for example "npm test -- {file}". Set it, or write a Check line with its command`); continue; }
       run = CFG.verify.test_command.split('{file}').join(shq(path));
     } else {
       if (!/^[\w.-]+$/.test(name) || name === 'setup') { no(`"${name}" is not a check name (letters, digits, "-", "_", "."; not "setup")`); continue; }
-      run = code[0] ?? CFG.regatta.checks[name] ?? '';
+      const own = Object.hasOwn(CFG.regatta.checks, name) ? CFG.regatta.checks[name] : '';
+      if (own && code[0] && code[0].trim() !== own.trim()) { no(`${name} is a check of the config (regatta.checks), which every candidate has to pass, so a plan cannot give it another command. Leave the command out, or give yours another name`); continue; }
+      run = own || (code[0] ?? '');
       if (!run) { no(`${name}: no command here and none in config regatta.checks.${name}`); continue; }
     }
     if (out.checks.some(c => c.name === name)) { no(`${name} is there twice`); continue; }
@@ -2943,8 +2946,10 @@ const GIT_ENV: NodeJS.ProcessEnv = { ...process.env, GIT_LITERAL_PATHSPECS: '1' 
 for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_PREFIX']) delete GIT_ENV[k];
 // In a worktree of a run, git may not look further up: a copy that lost its .git file would otherwise mean the person's
 // own checkout around it.
+// No housekeeping on the side either: "gc" also forgets worktrees of other work whose folder is away.
+const QUIET = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false'];
 function gitTry(a: string[], cwd = ROOT): { ok: boolean; out: string; err: string } {
-  const r = spawnSync('git', a, { cwd, env: cwd === ROOT ? GIT_ENV : { ...GIT_ENV, GIT_CEILING_DIRECTORIES: dirname(cwd) }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  const r = spawnSync('git', [...QUIET, ...a], { cwd, env: cwd === ROOT ? GIT_ENV : { ...GIT_ENV, GIT_CEILING_DIRECTORIES: dirname(cwd) }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
   return { ok: r.status === 0, out: r.stdout ?? '', err: (r.stderr ?? '').trim() || r.error?.message || '' };
 }
 function gitDo(a: string[], cwd = ROOT): string {
@@ -2963,6 +2968,7 @@ const projectPrefix = () => (prefix ??= gitDo(['rev-parse', '--show-prefix']).re
 const here = (f: string) => (projectPrefix() ? posix.relative(projectPrefix(), f) : f);
 const has = (rev: string, f: string) => gitTry(['cat-file', '-e', `${rev}:./${f}`]).ok;
 const changedFiles = (a: string, b: string) => nul(gitDo(['diff', '--name-only', '--no-renames', '-z', a, b])).map(here);
+const removedFiles = (a: string, b: string) => nul(gitDo(['diff', '--name-only', '--no-renames', '--diff-filter=D', '-z', a, b])).map(here);
 const short = (sha: string | null | undefined) => (sha ? sha.slice(0, 9) : '—');
 function dirty(cwd = ROOT): { tracked: string[]; untracked: string[] } {
   const rows = nul(gitDo(['status', '--porcelain=v1', '-z', '-uall', '--no-renames'], cwd));
@@ -2982,18 +2988,18 @@ type RunStatus = 'pending' | 'running' | 'evaluating' | 'passed' | 'failed' | 'c
 type CandStatus = 'pending' | 'running' | 'evaluating' | 'passed' | 'failed' | 'timed_out' | 'cancelled' | 'adopted';
 interface Result { name: string; acs: number[]; pass: boolean; code: number | null; timed_out: boolean; ms: number; log: string }
 interface Cand {
-  id: string; slot: number; branch: string; focus: string | null; status: CandStatus; attempts: number; started_at: string | null; deadline: string | null;
+  id: string; slot: number; branch: string; focus: string | null; status: CandStatus; attempts: number; turn: number; started_at: string | null; deadline: string | null;
   commit: string | null; settled_at: string | null; model: string | null; usage: string | null; reasons: string[]; notes: string[]; files: string[];
   rulings: { text: string; architectural: boolean }[]; late: number; raised: boolean;
   checks: Result[] | null; samples: number[] | null; judged: Record<string, { pass: boolean; why: string }>; findings: { severity: string; where: string; what: string }[]; summary: string;
 }
 interface Settings { parallel: number; timeout_s: number; setup: string; check_timeout_s: number; samples: number; protected: string[]; resources: Resource[]; env: Record<string, string>; pass_env: string[]; port_base: number; slot_base: number; tag: string }
 // Written before each step of `adopt`, so a run that was cut off can be picked up where it stopped.
-interface Adoption { candidate: string; by: string; words: string; at: string; from: string; source: string; commits: number; result: string | null; phase: 'preparing' | 'moving' | 'moved' | 'recorded' }
+interface Adoption { candidate: string; by: string; words: string; at: string; from: string; source: string; commits: number; result: string | null; phase: 'preparing' | 'built' | 'moving' | 'moved' | 'recorded' }
 interface Run {
-  schema: number; task: string; run: string; status: RunStatus; outcome: 'WINNER' | 'TIE' | 'NO_WINNER' | null; recommended: string | null; tied: string[]; why: string;
+  schema: number; task: string; run: string; uid: string; status: RunStatus; outcome: 'WINNER' | 'TIE' | 'NO_WINNER' | null; recommended: string | null; tied: string[]; why: string;
   created_at: string; updated_at: string; branch: string; baseline: string; versions: { plan: string; task: string }; approval: Approval; host: string;
-  settings: Settings; checks: RCheck[]; judge: RSpec['judge']; metric: RMetric | null; open: string[]; fixed: string[]; protect: string[]; plan_files: string[]; untracked: string[];
+  settings: Settings; checks: RCheck[]; acs: { n: number; text: string; verify: string[] }[]; judge: RSpec['judge']; metric: RMetric | null; open: string[]; fixed: string[]; protect: string[]; plan_files: string[]; untracked: string[];
   baseline_checks: Result[] | null; baseline_samples: number[] | null; candidates: Cand[]; adoption: Adoption | null; alerts: string[];
   started: boolean; raised: boolean; logged: string[];   // candidates were placed; the resources of the checks may exist; entries the ledger got
 }
@@ -3004,6 +3010,11 @@ const treeOf = (r: Run, name: string) => join(runDir(r), 'worktrees', name);
 const homeOf = (r: Run, name: string) => resolve(treeOf(r, name), projectPrefix() || '.');   // the project inside a worktree
 const markOf = (r: Run, name: string) => join(runDir(r), 'ready', name);   // written when a worktree is complete
 const label = (c: Cand) => c.id.toUpperCase();
+const ref = (r: Run, c: Cand) => `${r.run}/${label(c)}`;   // how a command names it: an agent of an old run must not reach a new one
+// "r1" is a name on this machine only: another clone may have an r1 of its own, and its ledger arrives with a merge. So an
+// entry in the ledger carries the id of its run, and only an entry with this id is this run's.
+const signed = (r: Run) => ` · run ${r.uid}`;
+const inLedger = (r: Run, plan: string, entry: string) => plan.split('\n').some(l => l.includes(` · regatta ${r.run} · ${entry}`) && l.trimEnd().endsWith(signed(r)));
 const settled = (c: Cand) => !['pending', 'running'].includes(c.status);
 const eligible = (r: Run) => r.candidates.filter(c => c.status === 'passed' || c.status === 'adopted');
 const runNames = (task: string) => (existsSync(runsDir(task)) ? readdirSync(runsDir(task)).filter(n => /^r\d+$/.test(n) && existsSync(join(runsDir(task), n, 'manifest.json'))).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))) : []);
@@ -3057,25 +3068,100 @@ function lockRuns(task: string) {
   process.on('exit', takeLock(f, pid => `another "botsman regatta" command is working on ${task}${pid ? ` (process ${pid})` : ''}. Wait for it, or remove ${rel(f)} if none is running`));
 }
 
-// Runs that are open at the same time on this machine must not meet on a port or a {slot}, also when they are in different
-// checkouts. Each holds a block of 10 slots and their 100 ports. A note in the temp folder names the manifest of the
-// holder; the block of a run that is over or gone is free again.
+// Runs that are open at the same time on this machine, also in different checkouts, must not meet on a port or a {slot}, and
+// must take turns on an exclusive resource. Notes say who has what. A note names the manifest of its run, and that one says
+// whether the run is open and the resource in use, so a note nobody took away does no harm. The notes are in /tmp and not in
+// TMPDIR: that one differs between shells, and two runs would not see each other.
 const BLOCK = 10, MOST = BLOCK - 2;
-function leaseSlots(r: Run): number {
-  const dir = join(tmpdir(), `botsman-slots-${userInfo().uid}`), mine = join(runDir(r), 'manifest.json');
-  const free = takeLock(join(dir, 'lock'), () => `could not reserve ports: remove ${join(dir, 'lock')} if no other botsman command is running`);
+const manifestOf = (r: Run) => join(runDir(r), 'manifest.json');
+const rootOf = (manifest: string) => resolve(manifest, '../../../../../..');
+const REGISTRY = join(process.platform === 'win32' ? tmpdir() : '/tmp', `botsman-${userInfo().uid}`);
+function registry<T>(work: (dir: string) => T): T {
+  const dir = REGISTRY;
   try {
-    for (let base = 0; r.settings.port_base + (base + BLOCK) * 10 <= 65536; base += BLOCK) {
-      const note = join(dir, String(r.settings.port_base + base * 10));
-      let taken = false;
-      try { const holder = readFileSync(note, 'utf8'); taken = holder !== mine && isOpen(JSON.parse(readFileSync(holder, 'utf8'))); } catch { /* nobody holds it */ }
-      if (taken) continue;
-      writeFileSync(note, mine);
-      return base;
-    }
-  } finally { free(); }
-  throw new Stop(`no free ports from ${r.settings.port_base} up (config regatta.port_base): too many Regattas are open on this machine`);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Everybody can write to /tmp, so the folder may be somebody else's, or a link.
+    const is = lstatSync(dir);
+    if (!is.isDirectory() || (process.platform !== 'win32' && is.uid !== userInfo().uid)) throw new Stop(`${dir} is not a folder of yours, so nobody can trust what it says about ports and resources. Look at it, and remove it or have it removed`);
+    writeFileSync(join(dir, 'README'), 'Open Regattas of botsman note here which ports, slots and exclusive resources they use. Safe to delete when none is open.\n');
+  } catch (e: any) {
+    if (e instanceof Stop) throw e;
+    throw new Stop(`cannot write to ${dir} (${e.code}). Open Regattas on this machine note there which ports and resources they use: allow this command to write to it`);
+  }
+  const free = takeLock(join(dir, 'lock'), () => `could not reserve ports and resources: remove ${join(dir, 'lock')} if no other botsman command is running`);
+  try { return work(dir); } finally { free(); }
 }
+const anyRaised = (r: Run) => r.raised || r.candidates.some(c => c.raised);
+// A block of 10 slots and their 100 ports. Two runs may count their ports from different places (regatta.port_base), so
+// both are compared: the slots, and the ports as numbers.
+function lease(r: Run) {
+  const s = r.settings, mine = manifestOf(r);
+  registry(dir => {
+    const others: { slot: number; port: number }[] = [];
+    for (const f of readdirSync(dir).filter(x => x.startsWith('run-'))) {
+      const at = readFileSync(join(dir, f), 'utf8');
+      if (at === mine) continue;
+      try { const o: Run = JSON.parse(readFileSync(at, 'utf8')); if (isOpen(o) || anyRaised(o)) { others.push({ slot: o.settings.slot_base, port: o.settings.port_base + o.settings.slot_base * 10 }); continue; } } catch { /* that checkout is gone */ }
+      rmSync(join(dir, f), { force: true });
+    }
+    const free = (slot: number) => !others.some(o => o.slot === slot || Math.abs(o.port - (s.port_base + slot * 10)) < BLOCK * 10);
+    if (s.slot_base < 0 || !free(s.slot_base)) {
+      if (anyRaised(r)) throw new Stop(`another open Regatta took the slots and ports of ${r.run} meanwhile. Settle the candidates that are running, then go on`);
+      let slot = 0;
+      while (!free(slot)) slot += BLOCK;
+      if (s.port_base + (slot + BLOCK) * 10 > 65536) throw new Stop(`no free ports from ${s.port_base} up (config regatta.port_base): too many Regattas are open on this machine`);
+      s.slot_base = slot; saveRun(r);
+    }
+    writeFileSync(join(dir, `run-${digest(mine)}`), mine);
+  });
+}
+// An exclusive resource goes by its name, on the whole machine. It is taken before "down" and "up" touch it, and it is in use
+// as long as the manifest of the holder says so, or the command that took it runs. A command that holds one touches its note
+// every few seconds; an old note is one of a command that ended, and its process number may be somebody else's now.
+interface Hold { manifest: string; who: string; pid: number }
+const holdFile = (dir: string, x: Resource) => join(dir, `use-${digest(x.name.trim().toLowerCase())}`);
+function inUse(h: Hold, file: string): Run | null {
+  try {
+    const o: Run = JSON.parse(readFileSync(h.manifest, 'utf8'));
+    const raised = h.who === 'check' ? o.raised : o.candidates.find(c => c.id === h.who)?.raised;
+    return raised || (h.pid !== process.pid && alive(h.pid) && Date.now() - statSync(file).mtimeMs < 60_000) ? o : null;
+  } catch { return null; }
+}
+function holderOf(r: Run, who: string, file: string): { h: Hold; run: Run } | null {
+  let h: Hold;
+  try { h = JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
+  if (h.manifest === manifestOf(r) && h.who === who) return null;
+  const run = inUse(h, file);
+  return run && { h, run };
+}
+const taken = new Set<string>();
+function reserve(r: Run, who: string) {
+  lease(r);
+  const only = r.settings.resources.filter(x => x.exclusive);
+  if (only.length) registry(dir => {
+    for (const x of only) {
+      const o = holderOf(r, who, holdFile(dir, x));
+      if (o) throw new Stop(`"${x.name}" is in use by ${o.run.run} of ${o.run.task} in ${rootOf(o.h.manifest)} (${o.h.who === 'check' ? 'its checks' : o.h.who.toUpperCase()}). It is exclusive: wait until that is done, or settle or cancel it there. If a command was cut off there, "${RUN} regatta resume ${o.run.task}" in that folder gives it back`);
+    }
+    if (!taken.size) {
+      setInterval(() => { for (const f of taken) try { utimesSync(f, new Date(), new Date()); } catch { /* given back */ } }, 5000).unref();
+      process.on('exit', () => { for (const f of taken) try { const h: Hold = JSON.parse(readFileSync(f, 'utf8')); if (h.pid === process.pid && !inUse(h, f)) rmSync(f, { force: true }); } catch { /* somebody else has it now */ } });
+    }
+    for (const x of only) { writeFileSync(holdFile(dir, x), JSON.stringify({ manifest: manifestOf(r), who, pid: process.pid } satisfies Hold)); taken.add(holdFile(dir, x)); }
+  });
+}
+// After the manifest says that it is not in use any more. The checks keep theirs until their command ends, so that nobody gets
+// in between two rounds.
+function giveBack(r: Run, who: string) {
+  if (r.settings.resources.some(x => x.exclusive)) registry(dir => {
+    for (const x of r.settings.resources.filter(y => y.exclusive)) try {
+      const h: Hold = JSON.parse(readFileSync(holdFile(dir, x), 'utf8'));
+      if (h.manifest === manifestOf(r) && h.who === who) { rmSync(holdFile(dir, x), { force: true }); taken.delete(holdFile(dir, x)); }
+    } catch { /* no note */ }
+  });
+}
+// "down" of an exclusive resource would pull it away from a run that has it by now.
+const notOurs = (r: Run, who: string, x: Resource) => !!x.exclusive && !!registry(dir => holderOf(r, who, holdFile(dir, x)));
 
 // ----- running a command: its own process group, a time limit, a fixed environment -----
 
@@ -3088,7 +3174,7 @@ let signals = false;
 // descriptor 3 closes with it, and the group ends itself. It is a child of a child, so that a "wait" in the command does
 // not wait for it.
 const LIFELINE = '( (read _ <&3; kill -9 0) 2>/dev/null & )\nexec 3<&-\n';
-function shell(line: string, o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; show?: boolean }): Promise<Ran> {
+function shell(line: string, o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; show?: boolean; until?: () => boolean }): Promise<Ran> {
   if (!signals) { signals = true; for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(s, () => { groups.forEach(killGroup); process.exit(130); }); }
   return new Promise(resolve => {
     const t0 = Date.now();
@@ -3096,9 +3182,10 @@ function shell(line: string, o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs
     if (c.pid) groups.add(c.pid);
     let out = '', stdout = '', timedOut = false, over = false, code: number | null = null, late: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => { timedOut = true; if (c.pid) killGroup(c.pid); }, o.timeoutMs);
+    const watch = o.until && setInterval(() => { if (o.until!()) { timedOut = true; if (c.pid) killGroup(c.pid); } }, 250);
     const finish = () => {
       if (over) return;
-      over = true; clearTimeout(timer); clearTimeout(late);
+      over = true; clearTimeout(timer); clearTimeout(late); clearInterval(watch);
       for (const x of c.stdio) x?.destroy();
       if (c.pid) groups.delete(c.pid);
       resolve({ code: timedOut ? null : code, ms: Date.now() - t0, timedOut, out, stdout });
@@ -3118,7 +3205,7 @@ const tail = (s: string, n = 15) => s.trim().split('\n').slice(-n).join('\n');
 // first slot of the run, one after another, so all of them see the same conditions; agents use the ones after it. No slot
 // is 0: for a numbered resource, such as a Redis database, 0 is the one everybody uses.
 const SHELL_ENV = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ'];
-interface Lane { key: string; slot: number; cwd: string; tmp: string; env: NodeJS.ProcessEnv }
+interface Lane { who: string; key: string; slot: number; cwd: string; tmp: string; env: NodeJS.ProcessEnv }
 const fill = (s: Settings, l: { key: string; slot: number }, text: string) => text.split('{lane}').join(l.key).split('{slot}').join(String(l.slot)).replace(/\{port(?:\+(\d))?\}/g, (_, n) => String(s.port_base + l.slot * 10 + Number(n ?? 0)));
 function openLane(r: Run, who: string, nth: number, cwd: string, cache?: string): Lane {
   const s = r.settings, slot = s.slot_base + 1 + nth;
@@ -3130,7 +3217,7 @@ function openLane(r: Run, who: string, nth: number, cwd: string, cache?: string)
   mkdirSync(env.TMPDIR); mkdirSync(env.XDG_CACHE_HOME, { recursive: true });
   for (const [k, v] of [...Object.entries(s.env), ...s.resources.flatMap(x => Object.entries(x.env ?? {}))]) env[k] = fill(s, { key, slot }, v);
   Object.assign(env, { BOTSMAN_REGATTA: `${r.task}/${r.run}`, BOTSMAN_LANE: key, BOTSMAN_SLOT: String(slot), BOTSMAN_PORT: fill(s, { key, slot }, '{port}') });
-  return { key, slot, cwd, tmp, env };
+  return { who, key, slot, cwd, tmp, env };
 }
 const closeLane = (l: Lane) => rmSync(l.tmp, { recursive: true, force: true });
 const answers = (host: string, port: number) => new Promise<boolean>(ok => { const c = connect({ host, port }); const end = (v: boolean) => { c.destroy(); ok(v); }; c.setTimeout(500, () => end(false)); c.on('connect', () => end(true)); c.on('error', () => end(false)); });
@@ -3150,7 +3237,7 @@ async function raise(r: Run, l: Lane) {
   }
 }
 async function lower(r: Run, l: Lane) {
-  for (const x of [...r.settings.resources].reverse()) if (x.down) {
+  for (const x of [...r.settings.resources].reverse()) if (x.down && !notOurs(r, l.who, x)) {
     const ran = await shell(fill(r.settings, l, x.down), { cwd: existsSync(l.cwd) ? l.cwd : ROOT, env: l.env, timeoutMs: r.settings.check_timeout_s * 1000 });
     if (ran.code !== 0) console.log(`⚠ resource "${x.name}" was not removed for ${l.key}: ${redact(r, tail(ran.out, 2))}`);
   }
@@ -3165,13 +3252,14 @@ function redact(r: Run, text: string): string {
 
 // ----- worktrees -----
 
-// Git keeps a new worktree locked until its files are written. When it was killed before that, one --force is refused and
-// "prune" skips it, hence two. The second call is for a folder that is already gone.
+// Git keeps a new worktree locked until its files are written. When it was killed before that, one --force is refused,
+// hence two. The second call is for a folder that is already gone. Never "git worktree prune": it forgets every worktree of
+// the repository whose folder is away at that moment, also those of other work on a disk that is not connected.
+const forgetTree = (dir: string) => { if (!existsSync(dir)) gitTry(['worktree', 'remove', '--force', '--force', dir]); };
 function dropTree(dir: string) {
   gitTry(['worktree', 'remove', '--force', '--force', dir]);
   rmSync(dir, { recursive: true, force: true });
-  gitTry(['worktree', 'remove', '--force', '--force', dir]);
-  gitTry(['worktree', 'prune']);
+  forgetTree(dir);
 }
 function addTree(dir: string, a: string[]) {
   if (existsSync(dir)) return;
@@ -3209,6 +3297,7 @@ async function freshCopy(r: Run, who: string, sha: string) {
 // The resources of the checks exist only inside this. The manifest says so first: if the script is killed, the next command
 // removes them.
 async function withResources<T>(r: Run, who: string, work: (l: Lane) => Promise<T>): Promise<T> {
+  reserve(r, 'check');
   const l = openLane(r, 'check', 0, homeOf(r, `check-${who}`));
   try {
     r.raised = true; saveRun(r);
@@ -3243,7 +3332,7 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   const n = Number(optVal('--candidates') ?? R.candidates);
   if (n > MOST) no.push(`at most ${MOST} candidates fit in one run`);
   if (!Number.isInteger(n) || n < 2 || n > R.max_candidates) no.push(`--candidates must be a number from 2 to ${R.max_candidates} (config regatta.max_candidates)`);
-  for (const [k, v] of Object.entries({ parallel: R.parallel, timeout_s: R.timeout_s, check_timeout_s: R.check_timeout_s, samples: R.samples })) if (!Number.isInteger(v) || v < 1) no.push(`config regatta.${k} must be a whole number above 0`);
+  for (const [k, v] of Object.entries({ parallel: R.parallel, timeout_s: R.timeout_s, check_timeout_s: R.check_timeout_s, samples: R.samples, port_base: R.port_base })) if (!Number.isInteger(v) || v < 1 || v > 2e6) no.push(`config regatta.${k} must be a whole number from 1 to 2000000`);   // a longer time does not fit a timer
   const focus = args.flatMap((a, i) => (a === '--focus' ? [args[i + 1] ?? ''] : []));
   if (focus.length > n) no.push(`${focus.length} --focus for ${n} candidates`);
   const old = lastRun(t.id);
@@ -3279,17 +3368,18 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   }
 
   const texts = (env: Record<string, unknown> | undefined) => Object.fromEntries(Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]));
-  const taken = [...runNames(t.id), ...gitDo(['for-each-ref', '--format=%(refname)', `refs/heads/regatta/${t.id}/`]).split('\n').map(x => x.split('/')[4] ?? '')].map(x => Number(x.match(/^r(\d+)$/)?.[1] ?? 0));
+  // A number that was never used: not here, not on a branch, and not in the ledger, which may come from another clone.
+  const taken = [...runNames(t.id), ...gitDo(['for-each-ref', '--format=%(refname)', `refs/heads/regatta/${t.id}/`]).split('\n').map(x => x.split('/')[4] ?? ''), ...planOf(t).ledger.map(l => l.match(/ · regatta (r\d+)\b/)?.[1] ?? '')].map(x => Number(x.match(/^r(\d+)$/)?.[1] ?? 0));
   const name = `r${Math.max(0, ...taken) + 1}`;
   const r: Run = {
-    schema: FORMAT, task: t.id, run: name, status: 'pending', outcome: null, recommended: null, tied: [], why: '',
+    schema: FORMAT, task: t.id, run: name, uid: digest(`${ROOT} ${t.id} ${name} ${Date.now()} ${process.pid}`).slice(0, 6), status: 'pending', outcome: null, recommended: null, tied: [], why: '',
     created_at: new Date().toISOString(), updated_at: '', branch: branch!, baseline: headOf(), versions: { plan: planVersion(t), task: taskVersion(t) }, approval: approvalOf(t).last!, host: `${process.platform} ${process.arch}, node ${process.version}`,
-    settings: { parallel: R.resources!.some(x => x.exclusive) ? 1 : R.parallel, timeout_s: R.timeout_s, setup: R.setup, check_timeout_s: R.check_timeout_s, samples: R.samples, protected: guarded, resources: R.resources!.map(x => ({ ...x, env: texts(x.env) })), env: texts(R.env), pass_env: R.pass_env, port_base: R.port_base, slot_base: 0, tag: digest(`${ROOT} ${t.id} ${name}`).slice(0, 4) },
-    checks: spec.checks, judge: spec.judge, metric: spec.metric, open: spec.open, fixed: spec.fixed, protect: spec.protect, plan_files: planOf(t).files, untracked: d.untracked,
+    settings: { parallel: R.resources!.some(x => x.exclusive) ? 1 : R.parallel, timeout_s: R.timeout_s, setup: R.setup, check_timeout_s: R.check_timeout_s, samples: R.samples, protected: guarded, resources: R.resources!.map(x => ({ ...x, env: texts(x.env) })), env: texts(R.env), pass_env: R.pass_env, port_base: R.port_base, slot_base: -1, tag: digest(`${ROOT} ${t.id} ${name}`).slice(0, 4) },
+    checks: spec.checks, acs: t.ac.filter(a => !a.struck).map(a => ({ n: a.n, text: a.text.replace(/\n/g, ' / '), verify: a.verify })), judge: spec.judge, metric: spec.metric, open: spec.open, fixed: spec.fixed, protect: spec.protect, plan_files: planOf(t).files, untracked: d.untracked,
     baseline_checks: null, baseline_samples: null, adoption: null, alerts: [], started: false, raised: false, logged: [],
     candidates: Array.from({ length: n }, (_, i) => {
       const id = `c${String(i + 1).padStart(2, '0')}`;
-      return { id, slot: i + 1, branch: `regatta/${t.id}/${name}/${id}`, focus: focus[i]?.trim() || null, status: 'pending', attempts: 0, started_at: null, deadline: null, commit: null, settled_at: null, model: null, usage: null, reasons: [], notes: [], files: [], rulings: [], late: 0, raised: false, checks: null, samples: null, judged: {}, findings: [], summary: '' } as Cand;
+      return { id, slot: i + 1, branch: `regatta/${t.id}/${name}/${id}`, focus: focus[i]?.trim() || null, status: 'pending', attempts: 0, turn: 0, started_at: null, deadline: null, commit: null, settled_at: null, model: null, usage: null, reasons: [], notes: [], files: [], rulings: [], late: 0, raised: false, checks: null, samples: null, judged: {}, findings: [], summary: '' } as Cand;
     }),
   };
   // The same brief and plan for everyone, frozen now. Entries about earlier runs would tell a candidate what others tried.
@@ -3297,13 +3387,12 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   put(join(runDir(r), 'brief.md'), quiet(briefTask(ctx, t)));
   put(join(runDir(r), 'plan.md'), quiet(readFileSync(planPath(t), 'utf8')));
   saveRun(r);
-  r.settings.slot_base = leaseSlots(r);
-  saveRun(r);
   return continueStart(t, r);
 }
 
 // From "pending" to "running". Each step is skipped when it is already done, so `resume` can call it again.
 async function continueStart(t: Task, r: Run): Promise<number> {
+  lease(r);
   if (!r.baseline_checks) {
     console.log(`${r.run}: checking the baseline ${short(r.baseline)}`);
     let done: Awaited<ReturnType<typeof checkCommit>>;
@@ -3364,13 +3453,13 @@ function candidateCard(t: Task, r: Run, c: Cand): string {
   o.push(`- Brief: \`${join(runDir(r), 'brief.md')}\``);
   o.push(`- Plan: \`${join(runDir(r), 'plan.md')}\``);
   o.push(`- Time: ${r.settings.timeout_s} s from the moment you are started. Only what is committed by then counts.`);
-  o.push(`- Run tests, builds and servers like this, never directly. It gives you your own database, port, cache and temp folder:`, '', '  ```bash', `  node ${shq(SCRIPT)} regatta exec ${t.id} ${label(c)} -- <command>`, '  ```', '');
+  o.push(`- Run tests, builds and servers like this, never directly. It gives you your own database, port, cache and temp folder:`, '', '  ```bash', `  node ${shq(SCRIPT)} regatta exec ${t.id} ${ref(r, c)} -- <command>`, '  ```', '');
   o.push('## Direction', '', c.focus ?? 'None given. Choose the approach you think is best within what is open.', '');
   o.push('## Open: yours to decide', '', ...r.open.map(x => `- ${x}`), '');
   if (r.fixed.length) o.push('## Fixed: not yours to change', '', ...r.fixed.map(x => `- ${x}`), '');
   o.push('## You are checked by', '', ...r.checks.map(x => `- \`${x.run}\`${x.acs.length ? ` (${x.acs.map(n => 'AC' + n).join(', ')})` : ''}`), ...r.judge.map(j => `- the evaluator: ${j.acs.map(n => 'AC' + n).join(', ')} · ${j.what}`));
   if (r.metric) o.push(`- measured: ${r.metric.name} (${r.metric.unit}, ${r.metric.better} is better), \`${r.metric.run}\``);
-  o.push('', '## Files you must not change', '', 'Changing one of these ends your candidate, whatever the reason.', '', ...protectedPaths(r).map(x => `- \`${x}\``), `- a test or a test helper that exists already${namedTests(r).length ? `, except ${namedTests(r).map(x => `\`${x}\``).join(', ')}, which the plan names` : ''}. New ones are fine`, '- an existing entry of `scripts` in a `package.json`, or a new one that runs before, after or at install (`pre…`, `post…`, `prepare`)', '');
+  o.push('', '## Files you must not change', '', 'Changing one of these ends your candidate, whatever the reason.', '', ...protectedPaths(r).map(x => `- \`${x}\``), `- a test or a test helper that exists already${namedTests(r).length ? `, except ${namedTests(r).map(x => `\`${x}\``).join(', ')}, which the plan names` : ''}. New ones are fine`, '- an existing entry of `scripts` in a `package.json`, or a new one that runs before, after or at install (`pre…`, `post…`, `prepare`), also in a package you add', '');
   return o.join('\n');
 }
 
@@ -3393,6 +3482,15 @@ function candOf(r: Run, id: string | undefined): Cand {
   if (!c) throw new Stop(`name a candidate of ${r.run}: ${r.candidates.map(label).join(', ')}`);
   return c;
 }
+// "C01" is enough while the task has one run here. With more, the run has to be named: an agent, or a session, of an earlier
+// run would otherwise work on the candidate of the same name in the new one.
+function pick(task: string, last: Run, who: string | undefined): Cand {
+  const m = who?.match(/^(r\d+)\/(.+)$/i), run = m?.[1].toLowerCase(), names = runNames(task);
+  if (!run && names.length > 1) { const c = candOf(last, who); throw new Stop(`${task} has more than one run here, so name the run too: ${ref(last, c)}`); }
+  if (run && !names.includes(run)) throw new Stop(`${task} has no ${run} on this machine: ${names.join(', ')}`);
+  if (run && run !== last.run) throw new Stop(`${run} is over (${readRun(task, run).status}), and nothing more can be done with its candidates. The last run is ${last.run}`);
+  return candOf(last, m ? m[2] : who);
+}
 const MAX_ATTEMPTS = 2;   // a candidate whose agent was lost may be started once more, on the same worktree
 const overdue = (c: Cand) => c.status === 'running' && !!c.deadline && Date.now() > +new Date(c.deadline);
 const laneOf = (r: Run, c: Cand) => openLane(r, c.id, c.slot, homeOf(r, c.id), join(runDir(r), 'cache', c.id));
@@ -3402,13 +3500,33 @@ function strayChanges(t: Task, r: Run): string[] {
   const d = dirty(), plan = planFileOf(t), out: string[] = [];
   const files = [...d.tracked.filter(f => f !== plan), ...d.untracked.filter(f => !r.untracked.includes(f))];
   if (files.length) out.push(`the task's own checkout has changes that were not there at the start: ${files.join(', ')}. A candidate may have worked in the wrong folder`);
-  if (planVersion(t) !== r.versions.plan) out.push(`the plan changed after ${r.run} started`);
+  out.push(...changedSince(t, r));
   const pushed = gitDo(['for-each-ref', '--format=%(refname:short)', 'refs/remotes']).split('\n').filter(x => x.includes(`/regatta/${r.task}/${r.run}/`));
   if (pushed.length) out.push(`candidates' branches were published: ${pushed.join(', ')}`);
   return out;
 }
 
-async function regattaBegin(t: Task, r: Run, c: Cand): Promise<number> {
+// The gates of the start hold as long as the run is open: a decision, a dependency or the task itself may change meanwhile.
+const closedGates = (ctx: Ctx, t: Task) => {
+  const no = new Set(['take', 'plan'].flatMap(stage => gate(ctx, stage, t.id)).filter(l => l.level === 'fail').map(l => l.msg));
+  return no.size ? [`${t.id} can no longer be worked on: ${[...no].join('; ')}`] : [];
+};
+function changedSince(t: Task, r: Run): string[] {
+  return [...(planVersion(t) !== r.versions.plan ? [`the plan changed after ${r.run} started`] : []), ...(taskVersion(t) !== r.versions.task ? [`the task changed after ${r.run} started`] : [])];
+}
+// The versions are the ones of the start, and the yes to them was taken back or lost.
+const yesGone = (t: Task, r: Run) => (!changedSince(t, r).length && !approvalOf(t).current ? ['the yes to this plan is no longer in the ledger'] : []);
+// Why no candidate of this run may start now.
+function offCourse(ctx: Ctx, t: Task, r: Run): string[] {
+  const at = currentBranch();
+  return at !== r.branch ? [`this checkout is on ${at}, and ${r.run} belongs to ${r.branch}`] : [...changedSince(t, r), ...yesGone(t, r), ...closedGates(ctx, t)];
+}
+function mustGoOn(ctx: Ctx, t: Task, r: Run) {
+  const no = offCourse(ctx, t, r);
+  if (no.length) throw new Stop(`no candidate of ${r.run} can start:\n${no.map(x => `  ${x}`).join('\n')}\nThe person said yes to what was there at the start. Undo the change, or cancel this run (${RUN} regatta cancel ${t.id}) and start a new one.`);
+}
+
+async function regattaBegin(ctx: Ctx, t: Task, r: Run, c: Cand): Promise<number> {
   if (r.status !== 'running') throw new Stop(`${r.run} is ${r.status}, so no candidate can start`);
   const again = args.includes('--again');
   if (c.status === 'running' && !again) throw new Stop(`${label(c)} is already running since ${c.started_at}. If its agent is gone, start it once more with --again`);
@@ -3416,10 +3534,20 @@ async function regattaBegin(t: Task, r: Run, c: Cand): Promise<number> {
   if (c.attempts >= MAX_ATTEMPTS) throw new Stop(`${label(c)} was already started ${c.attempts} times. Settle it: submit ${label(c)} --commit SHA, --timed-out or --failed "why"`);
   const others = r.candidates.filter(x => x.status === 'running' && x !== c);
   if (others.length >= r.settings.parallel) throw new Stop(`${others.map(label).join(', ')} still running, and at most ${r.settings.parallel} may run at once${r.settings.resources.some(x => x.exclusive) ? ' (a resource is exclusive)' : ''}`);
+  mustGoOn(ctx, t, r);
+  if (again) {   // the commands of the lost agent end first: they use the same worktree and resources
+    c.turn++; saveRun(r);
+    const left = stillAtWork(r, c);
+    if (left.length) throw new Stop(`a command of ${label(c)} is still running (process ${left.join(', ')}). Stop it, then begin again`);
+  }
   await placeCandidate(t, r, c);
+  reserve(r, c.id);
   const l = laneOf(r, c);
   c.raised = true; saveRun(r);   // before "up": if this is killed, the next command removes what it left
-  try { await raise(r, l); } finally { closeLane(l); }
+  try { await raise(r, l); } catch (e) {
+    if (c.status === 'pending') { await lower(r, l); c.raised = false; saveRun(r); giveBack(r, c.id); }   // nobody is at work, so nothing is kept
+    throw e;
+  } finally { closeLane(l); }
   c.status = 'running'; c.attempts++; c.model = optVal('--model') ?? c.model;
   c.started_at = new Date().toISOString(); c.deadline = new Date(Date.now() + r.settings.timeout_s * 1000).toISOString();
   saveRun(r);
@@ -3433,9 +3561,12 @@ async function regattaBegin(t: Task, r: Run, c: Cand): Promise<number> {
 async function regattaExec(t: Task, r: Run, c: Cand): Promise<number> {
   if (!PASSTHROUGH.length) throw new Stop('usage: regatta exec <TASK> <C> -- <command>');
   const line = PASSTHROUGH.length === 1 ? PASSTHROUGH[0] : PASSTHROUGH.map(shq).join(' ');
+  const closed = () => { if (!isOpen(r)) throw new Stop(`${r.run} is over (${r.status}), and nothing runs in it any more: ${label(c)} is ${c.status}`); };
+  closed();
   if (c.status === 'passed' && existsSync(markOf(r, `check-${c.id}`))) {
     lockRuns(r.task);
-    r = readRun(r.task, r.run);
+    c = candOf(r = readRun(r.task, r.run), c.id);
+    closed();   // it may have been cancelled while this waited
     await settle(t, r);
     return withResources(r, c.id, async l => {
       const ran = await shell(line, { cwd: l.cwd, env: l.env, timeoutMs: r.settings.check_timeout_s * 1000, show: true });
@@ -3443,15 +3574,35 @@ async function regattaExec(t: Task, r: Run, c: Cand): Promise<number> {
       return ran.code ?? 124;
     });
   }
-  if (c.status !== 'running') throw new Stop(`${label(c)} is ${c.status}, not running`);
-  const left = +new Date(c.deadline!) - Date.now();
-  if (left <= 0) throw new Stop(`the time of ${label(c)} ended at ${c.deadline}. Stop and report what is committed`);
-  const l = laneOf(r, c);
+  // The note comes before the look at the manifest. Whoever settles this candidate writes the manifest first and then waits
+  // for the notes, so a command either sees that it is too late or is waited for.
+  const note = join(atWork(r, c), String(process.pid));
+  put(note, '');
   try {
-    const ran = await shell(line, { cwd: l.cwd, env: l.env, timeoutMs: left, show: true });
-    if (ran.timedOut) console.error(`stopped: the time of ${label(c)} is over`);
-    return ran.code ?? 124;
-  } finally { closeLane(l); }
+    c = candOf(r = readRun(r.task, r.run), c.id);
+    if (c.status !== 'running') throw new Stop(`${label(c)} is ${c.status}, not running`);
+    const left = +new Date(c.deadline!) - Date.now(), turn = c.turn;
+    if (left <= 0) throw new Stop(`the time of ${label(c)} ended at ${c.deadline}. Stop and report what is committed`);
+    const now = () => { try { return candOf(readRun(r.task, r.run), c.id); } catch { return null; } };
+    const over = () => { try { utimesSync(note, new Date(), new Date()); } catch { /* the run was removed */ } const x = now(); return x?.status !== 'running' || x.turn !== turn; };
+    const l = laneOf(r, c);
+    try {
+      const ran = await shell(line, { cwd: l.cwd, env: l.env, timeoutMs: left, show: true, until: over });
+      if (ran.timedOut) console.error(over() ? `stopped: ${ref(r, c)} is ${now()?.turn === turn ? now()!.status : 'started anew'}` : `stopped: the time of ${label(c)} is over`);
+      return ran.code ?? 124;
+    } finally { closeLane(l); }
+  } finally { rmSync(note, { force: true }); }
+}
+// Commands of a candidate that are still running, after giving them the time to see that they have to stop. Each touches its
+// note four times a second. An old note is one of a command that was killed, and its process number may be somebody else's now.
+const atWork = (r: Run, c: Cand) => join(runDir(r), 'at-work', c.id);
+function stillAtWork(r: Run, c: Cand): number[] {
+  const dir = atWork(r, c);
+  for (let i = 0; ; i++) {
+    const left = (existsSync(dir) ? readdirSync(dir) : []).map(Number).filter(pid => { try { return alive(pid) && Date.now() - statSync(join(dir, String(pid))).mtimeMs < 5000; } catch { return false; } });
+    if (!left.length || i >= 50) { if (!left.length) rmSync(dir, { recursive: true, force: true }); return left; }
+    sleep(100);
+  }
 }
 
 async function regattaSubmit(t: Task, r: Run, c: Cand): Promise<number> {
@@ -3476,6 +3627,8 @@ async function regattaSubmit(t: Task, r: Run, c: Cand): Promise<number> {
     const tip = shaOf(`refs/heads/${c.branch}`), dir = treeOf(r, c.id), end = +new Date(c.deadline!), over = Date.now() > end;
     if (!sha) throw new Stop('name the commit: --commit SHA (or --failed "why", or --timed-out)');
     if (sha !== tip && !(over && tip && isAncestor(sha, tip))) throw new Stop(`${short(sha)} is not the tip of ${c.branch} (${short(tip)})`);
+    const its = typeof said?.commit === 'string' ? shaOf(said.commit.trim()) : null;
+    if (typeof said?.commit === 'string' && (!its || !isAncestor(its, tip!) || isAncestor(its, r.baseline))) throw new Stop(`--report ${report}: it is about commit ${short(said.commit.trim())}, which is not on ${c.branch}. Is it the report of another candidate or run?`);
     if (sha === r.baseline || !isAncestor(r.baseline, sha)) throw new Stop(`${short(sha)} does not build on the baseline ${short(r.baseline)}`);
     if (gitDo(['rev-list', '--merges', `${r.baseline}..${sha}`]).trim()) throw new Stop(`${c.branch} has a merge commit: a candidate is a straight line of commits from the baseline`);
     const d = dirty(dir);
@@ -3499,7 +3652,7 @@ async function regattaSubmit(t: Task, r: Run, c: Cand): Promise<number> {
 
 // ----- verify: the script checks each commit itself -----
 
-const SETTINGS_FILE = /(^|\/)(package\.json|Makefile|pyproject\.toml|setup\.cfg|tox\.ini|tsconfig[^/]*\.json|\.[^/]*rc(\.[a-z]+)?|[^/]+\.config\.[a-z]+)$/;
+const SETTINGS_FILE = /(^|\/)(package\.json|Makefile|pyproject\.toml|setup\.cfg|tox\.ini|tsconfig[^/]*\.json|\.[^/]*rc(\.[a-z]+)?|[^/]+\.config\.[a-z]+|binding\.gyp|\.pnpmfile\.cjs|pnpm-workspace\.yaml|package\.(ya?ml|json5))$/;
 const under = (f: string, p: string) => f === p || f.startsWith(p.endsWith('/') ? p : p + '/');
 function integrity(r: Run, c: Cand): string[] {
   const broken: string[] = [];
@@ -3510,12 +3663,19 @@ function integrity(r: Run, c: Cand): string[] {
   const tests = c.files.filter(f => TEST_FILE.test(f) && !hit.includes(f) && has(r.baseline, f)), named = namedTests(r);
   const others = tests.filter(f => !named.includes(f));
   if (others.length) broken.push(`changed tests or test helpers that were there before: ${others.join(', ')}. A candidate may add new ones, and change only those the plan names in "files"`);
-  for (const f of c.files.filter(x => basename(x) === 'package.json')) {
-    const at = (sha: string) => { try { return JSON.parse(gitTry(['show', `${sha}:./${f}`]).out).scripts ?? {}; } catch { return null; } };
-    const was = at(r.baseline), is = at(c.commit!);
+  for (const f of c.files.filter(x => basename(x).toLowerCase() === 'package.json')) {
+    // Like npm, which skips a byte order mark. Not there: no scripts, so in a new package every install script is a new one.
+    // Not readable here, or a link to another file: null.
+    const at = (sha: string): Record<string, unknown> | null => {
+      const mode = gitDo(['ls-tree', sha, '--', f]).slice(0, 6);
+      if (!mode) return {};
+      try { const x = JSON.parse(gitDo(['show', `${sha}:./${f}`]).replace(/^\uFEFF/, '')); return mode !== '120000' && typeof x === 'object' && x ? x.scripts ?? {} : null; } catch { return null; }
+    };
+    const was = at(r.baseline) ?? {}, is = at(c.commit!);
+    if (!is) { broken.push(`${f} cannot be read, so nobody can tell which scripts npm would run`); continue; }
     // npm runs pre… and post… scripts by themselves, so a new one changes what an old command does.
-    const byItself = (k: string) => /^((pre|post)?(install|prepare)|prepublish)$/.test(k) || (/^(pre|post)/.test(k) && k.replace(/^(pre|post)/, '') in was);
-    const moved = was ? [...Object.keys(was).filter(k => is?.[k] !== was[k]), ...Object.keys(is ?? {}).filter(k => !(k in was) && byItself(k))] : [];
+    const byItself = (k: string) => /^((pre|post)?(install|prepare|dependencies)|prepublish|pnpm:devPreinstall)$/.test(k) || (/^(pre|post)/.test(k) && k.replace(/^(pre|post)/, '') in was);
+    const moved = [...Object.keys(was).filter(k => is[k] !== was[k]), ...Object.keys(is).filter(k => !(k in was) && byItself(k))];
     if (moved.length) broken.push(`changed scripts the checks may run: ${f} ${moved.join(', ')}`);
   }
   c.notes = c.late ? [`${c.late} later commit(s) came after its time and are not part of this`] : [];
@@ -3576,7 +3736,8 @@ async function measure(r: Run) {
       const ran = await shell(m.run, { cwd: l.cwd, env: l.env, timeoutMs: r.settings.check_timeout_s * 1000 });
       const last = ran.stdout.trim().split('\n').at(-1)?.trim() ?? '';
       put(join(runDir(r), 'logs', `${x.who}-metric-${i}.log`), redact(r, `$ ${m.run}\n${ran.out}\nexit ${ran.code}\n`));
-      if (ran.code !== 0 || !/^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(last)) x.broken = ran.code === 0 ? `its last line is "${redact(r, last).slice(0, 60)}", not a number` : ran.timedOut ? 'it ran out of time' : `it exits ${ran.code}`;
+      const plain = /^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(last);
+      if (ran.code !== 0 || !plain || !Number.isFinite(Number(last))) x.broken = ran.code === 0 ? `its last line is "${redact(r, last).slice(0, 60)}", not a ${plain ? 'finite ' : ''}number` : ran.timedOut ? 'it ran out of time' : `it exits ${ran.code}`;
       else if (i > 0) x.samples.push(Number(last));
     });
   }
@@ -3590,7 +3751,7 @@ interface Stat { median: number; min: number; max: number }
 function stat(xs: number[] | null): Stat | null {
   if (!xs?.length) return null;
   const s = [...xs].sort((a, b) => a - b), h = s.length >> 1;
-  return { median: s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2, min: s[0], max: s.at(-1)! };
+  return { median: s.length % 2 ? s[h] : s[h - 1] / 2 + s[h] / 2, min: s[0], max: s.at(-1)! };
 }
 // Two results differ only when their ranges do not meet: a gap inside the spread of the runs is not a difference.
 function versus(m: RMetric, a: Stat, b: Stat): 'better' | 'worse' | 'same' {
@@ -3614,8 +3775,8 @@ function metricLines(r: Run): string[] {
 
 function evaluationPack(t: Task, r: Run): string {
   const o = [`# Evaluation pack · ${t.id} · ${t.title} · ${r.run}`, '', `Baseline \`${r.baseline}\`. The candidates below passed every required check, run by the script on the exact commit. Who or what wrote them, and with which direction, is left out on purpose.`, ''];
-  o.push(`- Brief: \`${join(runDir(r), 'brief.md')}\``, `- Plan: \`${join(runDir(r), 'plan.md')}\``, `- To try something in a candidate's copy, run it like this, never directly. It gives you an empty database, a port and a temp folder of your own: \`cd ${shq(ROOT)} && node ${shq(SCRIPT)} regatta exec ${t.id} C01 -- <command>\``, '');
-  o.push('## Acceptance criteria', '', ...t.ac.filter(a => !a.struck).map(a => `- **AC${a.n}** · ${a.verify.join(', ')} — ${a.text.replace(/\n/g, ' / ')}`), '');
+  o.push(`- Brief: \`${join(runDir(r), 'brief.md')}\``, `- Plan: \`${join(runDir(r), 'plan.md')}\``, `- To try something in a candidate's copy, run it like this, never directly. It gives you an empty database, a port and a temp folder of your own: \`cd ${shq(ROOT)} && node ${shq(SCRIPT)} regatta exec ${t.id} ${ref(r, eligible(r)[0])} -- <command>\``, '');
+  o.push('## Acceptance criteria', '', ...r.acs.map(a => `- **AC${a.n}** · ${a.verify.join(', ')} — ${a.text}`), '');
   if (r.judge.length) o.push('## Yours to judge', '', 'No command proves these. Give each candidate a verdict with the reason.', '', ...r.judge.map(j => `- ${j.acs.map(n => 'AC' + n).join(', ')} · ${j.what}`), '');
   if (r.fixed.length) o.push('## Fixed: a candidate that changes one of these has a blocking finding', '', ...r.fixed.map(x => `- ${x}`), '');
   for (const c of eligible(r)) {
@@ -3625,6 +3786,7 @@ function evaluationPack(t: Task, r: Run): string {
   }
   const m = metricLines(r);
   if (m.length) o.push(`## ${r.metric!.name}`, '', `Median (lowest–highest) of ${r.settings.samples} runs, ${r.metric!.better} is better. When the ranges meet, the difference is not measurable and must not decide.`, '', `- Baseline: ${statText(r.metric!, stat(r.baseline_samples))}`, ...m.map(x => `- ${x}`), '');
+  o.push('## Your answer', '', 'Each entry of "candidates" names the commit it is about, exactly like this:', '', '```json', '{', '  "candidates": {', eligible(r).map(c => `    "${label(c)}": { "commit": "${c.commit}", "summary": "…", "ac": {}, "findings": [] }`).join(',\n'), '  }', '}', '```', '');
   o.push(...languageRules());
   return o.join('\n');
 }
@@ -3644,6 +3806,8 @@ async function regattaEvaluate(t: Task, r: Run): Promise<number> {
   for (const c of passed) {
     const v = by.get(label(c));
     if (!obj(v)) { no.push(`${label(c)} is missing`); continue; }
+    if (typeof v.commit !== 'string' || !v.commit.trim()) no.push(`${label(c)}: "commit" is missing. Copy it from the evaluation pack: it shows which code the verdict is about`);
+    else if (v.commit.trim().toLowerCase() !== c.commit) no.push(`${label(c)}: the verdict is for commit ${short(v.commit.trim())}, and ${label(c)} of ${r.run} is ${short(c.commit)}`);
     if (typeof v.summary !== 'string' || !v.summary.trim()) no.push(`${label(c)}: no summary`);
     for (const ac of judged) { const x = v.ac?.[ac]; if (typeof x?.pass !== 'boolean' || typeof x.why !== 'string' || !x.why.trim()) no.push(`${label(c)}: ${ac} needs { "pass": true or false, "why": "…" }`); else if (!x.pass) out.add(c); }
     if (!Array.isArray(v.findings ?? [])) { no.push(`${label(c)}: "findings" must be a list`); continue; }
@@ -3685,15 +3849,19 @@ const reportFile = (r: Run) => join(runDir(r), 'report.md');
 const stamp = (r: Run) => `<!-- ${[r.run, r.status, r.outcome ?? 'open', r.adoption?.phase === 'recorded' ? 'adopted' : 'not adopted'].join(', ')} -->`;
 function owed(t: Task, r: Run): { what: string; pay: () => void | Promise<void> }[] {
   const out: ReturnType<typeof owed> = [];
-  const down = (what: string, l: () => Lane, done: () => void) => out.push({ what, pay: async () => { const x = l(); try { await lower(r, x); } finally { closeLane(x); } done(); saveRun(r); } });
+  const down = (what: string, l: () => Lane, done: () => void) => out.push({ what, pay: async () => { const x = l(); try { await lower(r, x); } finally { closeLane(x); } done(); saveRun(r); giveBack(r, x.who); } });
   if (r.raised) down('the resources of the checks', () => openLane(r, 'check', 0, ROOT), () => { r.raised = false; });
-  for (const c of r.candidates) if (c.raised && c.status !== 'running') down(`the resources of ${label(c)}`, () => laneOf(r, c), () => { c.raised = false; });
+  for (const c of r.candidates) if (c.raised && c.status !== 'running') down(`the resources of ${label(c)}`, () => {
+    const left = stillAtWork(r, c);
+    if (left.length) console.log(`⚠ a command of ${label(c)} is still running (process ${left.join(', ')}), and its resources are removed now`);
+    return laneOf(r, c);
+  }, () => { c.raised = false; });
   // The ledger belongs to the task branch.
   const plan = currentBranch() === r.branch && existsSync(planPath(t)) ? readFileSync(planPath(t), 'utf8') : null;
   // Written once: a line somebody took out later stays out.
   const log = (due: boolean, entry: string, rest = '') => {
-    if (!due || plan === null || r.logged.includes(entry) || plan.includes(`regatta ${r.run} · ${entry}`)) return;
-    out.push({ what: `the ledger entry "${entry}"`, pay: () => { addToLedger(planPath(t), `- ${nowStamp()} · regatta ${r.run} · ${entry}${rest}`); r.logged.push(entry); saveRun(r); } });
+    if (!due || plan === null || r.logged.includes(entry) || inLedger(r, plan, entry)) return;
+    out.push({ what: `the ledger entry "${entry}"`, pay: () => { addToLedger(planPath(t), `- ${nowStamp()} · regatta ${r.run} · ${entry}${rest}${signed(r)}`); r.logged.push(entry); saveRun(r); } });
   };
   log(r.started, 'started', ` · baseline ${r.baseline} · plan ${r.versions.plan} · ${r.candidates.length} candidates`);
   log(!!r.outcome, 'result', ` · ${outcomeText(r)} · ${r.candidates.map(c => `${label(c)} ${c.status}${c.commit ? ' ' + short(c.commit) : ''}`).join(', ')}`);
@@ -3712,7 +3880,7 @@ function acResult(r: Run, c: Cand, n: number): string {
   if (by.some(x => !x.pass) || j?.pass === false) return 'fail';
   if (!c.checks?.length) return 'not checked';
   if (r.judge.some(x => x.acs.includes(n)) && !j) return 'not judged';
-  return 'pass';
+  return by.length || j ? 'pass' : 'not checked';
 }
 function writeReport(t: Task, r: Run) {
   const o = [`# Regatta ${r.run} · ${t.id} · ${t.title}`, ''];
@@ -3726,8 +3894,10 @@ function writeReport(t: Task, r: Run) {
     o.push(`| ${label(c)} | ${c.status === 'passed' || c.status === 'adopted' ? 'PASS' : c.status === 'failed' ? 'FAIL' : c.status} | ${r.metric ? statText(r.metric, stat(c.samples)) + ' | ' : ''}${esc(size)} | ${esc(verdict || '—')} |`);
   }
   if (r.metric) o.push('', `Baseline ${r.metric.name}: ${statText(r.metric, stat(r.baseline_samples))}. ${r.settings.samples} runs each, ${r.metric.better} is better.`, '', ...metricLines(r).map(x => `- ${x}`));
-  const acs = t.ac.filter(a => !a.struck);
-  o.push('', '## Acceptance criteria', '', `| AC | ${r.candidates.map(label).join(' | ')} |`, `|---|${r.candidates.map(() => '---').join('|')}|`, ...acs.map(a => `| AC${a.n} | ${r.candidates.map(c => acResult(r, c, a.n)).join(' | ')} |`));
+  // The criteria the run started with. One that came or changed later was not what anybody built or checked.
+  const acs = r.acs, now = t.ac.filter(a => !a.struck);
+  const later = now.flatMap(a => { const was = acs.find(x => x.n === a.n); return !was ? [`AC${a.n} was added after the run started, so nobody checked it.`] : was.text !== a.text.replace(/\n/g, ' / ') ? [`AC${a.n} was changed after the run started: the results are for its old text.`] : []; });
+  o.push('', '## Acceptance criteria', '', `| AC | ${r.candidates.map(label).join(' | ')} |`, `|---|${r.candidates.map(() => '---').join('|')}|`, ...acs.map(a => `| AC${a.n} | ${r.candidates.map(c => acResult(r, c, a.n)).join(' | ')} |`), ...(later.length ? ['', ...later.map(x => `- ${x}`)] : []));
   o.push('', '## Checks', '', `| Check | Baseline | ${r.candidates.map(label).join(' | ')} |`, `|---|---|${r.candidates.map(() => '---').join('|')}|`);
   const cell = (x: Result | undefined) => (x ? `[${x.pass ? 'pass' : x.timed_out ? 'time out' : 'fail'}](logs/${basename(x.log)})` : '—');
   for (const k of r.checks) o.push(`| ${esc(k.name)} | ${cell(r.baseline_checks?.find(x => x.name === k.name))} | ${r.candidates.map(c => cell(c.checks?.find(x => x.name === k.name))).join(' | ')} |`);
@@ -3747,31 +3917,33 @@ function writeReport(t: Task, r: Run) {
 
 function nextSteps(r: Run): string[] {
   const at = `${RUN} regatta`, id = r.task, out: string[] = [];
-  if (r.adoption && r.adoption.phase !== 'recorded') return [`adopting ${r.adoption.candidate.toUpperCase()} was cut off (${r.adoption.phase}): ${at} adopt ${id} ${r.adoption.candidate.toUpperCase()} goes on from there`];
+  if (r.adoption && r.adoption.phase !== 'recorded') return [`adopting ${r.adoption.candidate.toUpperCase()} is not finished (${r.adoption.phase}): ${at} adopt ${id} ${r.run}/${r.adoption.candidate.toUpperCase()} goes on from there`];
   if (r.status === 'pending') return [`the start was cut off: ${at} resume ${id}`];
   if (r.status === 'running') {
     const run = r.candidates.filter(c => c.status === 'running');
-    for (const c of run) out.push(overdue(c) ? `${label(c)} is over its time. Stop its agent if your host can. If it committed in time: ${at} submit ${id} ${label(c)} --commit SHA. If not: --timed-out` : `${label(c)} runs until ${c.deadline}. Agent done: ${at} submit ${id} ${label(c)} --commit SHA. Agent lost: ${c.attempts < MAX_ATTEMPTS ? `${at} begin ${id} ${label(c)} --again` : '--failed "why"'}`);
-    for (const c of r.candidates.filter(x => x.status === 'pending').slice(0, Math.max(0, r.settings.parallel - run.length))) out.push(`start ${label(c)}: ${at} begin ${id} ${label(c)}, then its agent`);
+    for (const c of run) out.push(overdue(c) ? `${label(c)} is over its time. Stop its agent if your host can. If it committed in time: ${at} submit ${id} ${ref(r, c)} --commit SHA. If not: --timed-out` : `${label(c)} runs until ${c.deadline}. Agent done: ${at} submit ${id} ${ref(r, c)} --commit SHA. Agent lost: ${c.attempts < MAX_ATTEMPTS ? `${at} begin ${id} ${ref(r, c)} --again` : '--failed "why"'}`);
+    for (const c of r.candidates.filter(x => x.status === 'pending').slice(0, Math.max(0, r.settings.parallel - run.length))) out.push(`start ${label(c)}: ${at} begin ${id} ${ref(r, c)}, then its agent`);
   }
   if (r.status === 'evaluating') out.push(!verified(r) || !existsSync(packFile(r)) ? `run the checks: ${at} verify ${id}` : `give evaluation-pack.md to a botsman-evaluator, then: ${at} evaluate ${id} --file FILE`);
-  if (r.status === 'passed') out.push(`show the report and ask which one to take, if any: ${at} adopt ${id} ${r.recommended ?? r.tied[0]} --by WHO --words TEXT, or ${at} cancel ${id}`);
+  if (r.status === 'passed') out.push(`show the report and ask which one to take, if any: ${at} adopt ${id} ${r.run}/${r.recommended ?? r.tied[0]} --by WHO --words TEXT, or ${at} cancel ${id}`);
   if (r.status === 'adopted') out.push(`evidence under each AC, then ${RUN} review-pack ${id} and the full review rounds of a build, then the done gate`);
   if (r.status === 'failed') out.push('nothing to adopt. Another run, a changed plan or a normal build is the person\'s choice');
   return out;
 }
 function printNext(r: Run) { const n = nextSteps(r); if (n.length) console.log(['', 'Next:', ...n.map(x => `  ${x}`)].join('\n')); }
 
-function regattaStatus(t: Task, r: Run): number {
+function regattaStatus(ctx: Ctx, t: Task, r: Run): number {
   const pid = lockHolder(taskLock(t.id)), busy = pid !== process.pid && !!pid && alive(pid);
   const missing = busy ? [] : owed(t, r).map(x => x.what);
-  if (JSON_OUT) { emit('regatta', { ...r, next: nextSteps(r), missing, busy }); return 0; }
+  const off = isOpen(r) ? offCourse(ctx, t, r) : [];
+  if (JSON_OUT) { emit('regatta', { ...r, next: nextSteps(r), missing, busy, blocked: off }); return 0; }
   console.log(`${r.run} of ${t.id} · ${t.title}: ${r.status}${r.outcome ? `, ${outcomeText(r)}` : ''}\nbaseline ${short(r.baseline)} on ${r.branch} · plan ${r.versions.plan}, approved by ${r.approval.by} on ${r.approval.at}`);
   for (const c of r.candidates) {
     const checks = c.checks?.length ? `checks ${c.checks.filter(x => x.pass).length}/${c.checks.length}` : '';
     console.log(`  ${label(c)}  ${overdue(c) ? 'over its time' : c.status}${c.reasons.length ? ` (${c.reasons.join('; ')})` : ''}  ${[short(c.commit), checks, r.metric && c.samples?.length ? statText(r.metric, stat(c.samples)) : '', c.attempts > 1 ? `attempt ${c.attempts}` : '', c.settled_at ? `use: ${c.usage ?? 'not reported by the host'}` : ''].filter(Boolean).join(' · ')}`);
   }
   for (const a of r.alerts) console.log(`⚠ ${a}`);
+  for (const x of off) console.log(`⚠ ${x}: until that is undone, no candidate starts and none is adopted`);
   if (busy) console.log(`⚠ another "botsman regatta" command is working on it now (process ${pid})`);
   if (missing.length) console.log(`⚠ the last command was cut off before it was done with: ${missing.join(', ')}. ${RUN} regatta resume ${t.id} does it`);
   if (existsSync(reportFile(r))) console.log(`report: ${rel(reportFile(r))}`);
@@ -3779,69 +3951,122 @@ function regattaStatus(t: Task, r: Run): number {
   return 0;
 }
 
-async function regattaResume(t: Task, r: Run): Promise<number> {
+async function regattaResume(ctx: Ctx, t: Task, r: Run): Promise<number> {
+  if (r.status === 'pending' || r.status === 'running') mustGoOn(ctx, t, r);
   if (r.status === 'pending') return continueStart(t, r);
   if (r.status === 'running') for (const c of r.candidates.filter(x => !settled(x))) await placeCandidate(t, r, c);
-  return regattaStatus(t, r);
+  return regattaStatus(ctx, t, r);
 }
 
 // ----- adopt: one candidate becomes the task branch -----
 // The commits are picked in a separate worktree first, so a conflict never touches the task's checkout. The task branch
 // then moves in one step, a fast-forward to the finished result. The journal in the manifest is written before each step:
 //   preparing  nothing happened to the task branch; the copy is thrown away and built again
-//   moving     the result exists; the branch is still where it was (go on) or already at the result (record it)
+//   built      the result exists; git has not written a single file of the task's checkout, so whatever is there is the person's
+//   moving     git was told to move the branch; it is still where it was (go on) or already at the result (record it)
 //   moved      the branch has the commits; the ledger entry may be missing
 //   recorded   finished
 // So a second run never picks a commit twice: it looks at where the branch is, not at how far the first run got.
 
-function mustFit(t: Task, r: Run, head: string, ours: string[] = []) {
+function mustFit(ctx: Ctx, t: Task, r: Run, head: string, o: { ours?: string[]; picked?: boolean } = {}) {
   const plan = planFileOf(t), no: string[] = [];
   if (!isAncestor(r.baseline, head)) no.push(`the baseline ${short(r.baseline)} is no longer in ${r.branch}: it was rebased or reset`);
-  else {
+  else if (!o.picked) {
     const other = changedFiles(r.baseline, head).filter(f => f !== plan);
     if (other.length) no.push(`${r.branch} changed since the baseline: ${other.join(', ')}`);
   }
   const there = gitTry(['show', `${head}:./${plan}`]);
   if (planVersion(t) !== r.versions.plan || !there.ok || planTextVersion(there.out) !== r.versions.plan) no.push('the plan is not the one the candidates were built from');
   if (taskVersion(t) !== r.versions.task) no.push('the task is not the one the candidates were built from');
-  const loose = dirty().tracked.filter(f => f !== plan && !ours.includes(f));
+  no.push(...yesGone(t, r), ...closedGates(ctx, t));
+  const loose = dirty().tracked.filter(f => f !== plan && !o.ours?.includes(f));
   if (loose.length) no.push(`changes that are not committed: ${loose.join(', ')}`);
   if (no.length) throw new Stop(`nothing was adopted:\n${no.map(x => `  ${x}`).join('\n')}\nThe candidates and their results stay as they are. A new comparison needs a new run.`);
 }
 
-// Files a cut-off fast-forward was busy with. Git removes the old file, then writes the new one, so a file can be missing,
-// complete or cut short. In each case every byte that is there is also in the result, and putting the old file back loses
-// nothing. Anything else is somebody's own change, also when git ignores the file and "git status" does not list it.
+// What stands in the task's checkout where the result needs a place, before git has written anything: it is the person's,
+// whatever is in it, and also when git ignores it. Files that git knows are covered by mustFit.
 type Kind = 'none' | 'file' | 'link' | 'folder' | 'other';
 function kindOf(abs: string): Kind {
   try { const x = lstatSync(abs); return x.isFile() ? 'file' : x.isSymbolicLink() ? 'link' : x.isDirectory() ? 'folder' : 'other'; } catch (e: any) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return 'none'; throw e; }
 }
-function halfMoved(from: string, result: string): { ours: string[]; foreign: string[] } {
+function inTheWay(from: string, result: string): string[] {
+  const same = renamed(from, result);
+  const out = new Set<string>(), known = (f: string) => gitTry(['cat-file', '-t', `HEAD:./${f}`]).out.trim() === 'blob' || same.has(f);
+  const gone = new Set(removedFiles(from, result));
+  for (const f of changedFiles(from, result).filter(x => !gone.has(x))) {
+    const kind = kindOf(join(ROOT, f));
+    if (kind === 'folder') {
+      const its = filesIn(f).find(x => !known(x));
+      if (its) out.add(its);
+    } else if (kind !== 'none') { if (!known(f)) out.add(f); }
+    // A file, or a link to a folder somewhere else, where the result has a folder.
+    else for (let d = posix.dirname(f); d !== '.' && !d.endsWith('..'); d = posix.dirname(d)) if (!['none', 'folder'].includes(kindOf(join(ROOT, d))) && !known(d)) out.add(d);
+  }
+  return [...out];
+}
+// Where the disk does not tell "Foo" from "foo", a file that the result renames like this is found under both names, and it is
+// the one git knows by the old name. New name → old name.
+function renamed(from: string, result: string): Map<string, string> {
+  const gone = removedFiles(from, result), out = new Map<string, string>();
+  const at = (f: string) => { try { const x = lstatSync(join(ROOT, f), { bigint: true }); return x.isDirectory() ? null : `${x.dev} ${x.ino}`; } catch { return null; } };
+  const fold = (f: string) => f.normalize('NFC').toLowerCase();
+  const old = new Map(gone.map(f => [fold(f), f]));
+  if (old.size) for (const f of changedFiles(from, result)) { const was = old.get(fold(f)); if (was && was !== f && at(f) && at(f) === at(was)) out.set(f, was); }
+  return out;
+}
+const filesIn = (folder: string) => readdirSync(join(ROOT, folder), { recursive: true, withFileTypes: true }).filter(x => !x.isDirectory()).map(x => posix.join(folder, relative(join(ROOT, folder), join(x.parentPath, x.name)).split(sep).join('/')));
+
+// Files a cut-off fast-forward was busy with. Git removes the old file, then writes the new one, so a file can be missing,
+// complete or cut short. A file cut short is the beginning of the new one, and so may be a file that somebody made after the
+// cut-off: nobody can tell ("unsure"), so it is copied aside before the old state is put back. Anything else is somebody's
+// own change, also when git ignores the file and "git status" does not list it.
+function halfMoved(from: string, result: string): { ours: string[]; foreign: string[]; unsure: string[] } {
   const d = dirty(), changed = new Set([...d.tracked, ...d.untracked]);
-  const ours: string[] = [], foreign: string[] = [], folders: string[] = [];
+  const ours: string[] = [], foreign: string[] = [], unsure: string[] = [], folders: string[] = [];
+  const same = renamed(from, result), olds = new Set(same.values());
   for (const f of changedFiles(from, result)) {
+    if (olds.has(f) || (same.has(f) && !changed.has(same.get(f)!))) continue;   // one file with two names: looked at once, and only when it is not as it was
     const abs = join(ROOT, f), kind = kindOf(abs);
     if (!changed.has(f) && (kind === 'none' || has('HEAD', f))) continue;
     if (kind === 'none') { ours.push(f); continue; }
     if (kind === 'folder') { folders.push(f); continue; }
     const have = kind === 'file' ? readFileSync(abs) : kind === 'link' ? Buffer.from(readlinkSync(abs)) : null;
     const want = spawnSync('git', ['cat-file', kind === 'link' ? '-p' : '--filters', `${result}:./${f}`], { cwd: ROOT, env: GIT_ENV, maxBuffer: 256 * 1024 * 1024 });
-    (have && want.status === 0 && want.stdout.subarray(0, have.length).equals(have) ? ours : foreign).push(f);
+    const whole = !!have && want.status === 0 && want.stdout.equals(have);
+    const begun = kind === 'file' && want.status === 0 && want.stdout.subarray(0, have!.length).equals(have!);
+    (whole || begun ? ours : foreign).push(f, ...(same.has(f) && (whole || begun) ? [same.get(f)!] : []));
+    if (begun && !whole) unsure.push(f);
   }
   // A file that became a folder: git's, unless something else is in it.
   for (const f of folders) {
-    const inside = readdirSync(join(ROOT, f), { recursive: true, withFileTypes: true }).filter(x => !x.isDirectory()).map(x => posix.join(f, relative(join(ROOT, f), join(x.parentPath, x.name)).split(sep).join('/')));
-    (inside.every(x => ours.includes(x)) ? ours : foreign).push(f);
+    (filesIn(f).every(x => ours.includes(x)) ? ours : foreign).push(f);
   }
-  return { ours, foreign };
+  return { ours, foreign, unsure };
 }
 
+// Copies, before anything is put back over them.
+function setAside(r: Run, files: string[]) {
+  for (const f of files) {
+    const text = readFileSync(join(ROOT, f));
+    let to = join(runDir(r), 'saved', f.replace(/\.\.\//g, '_/'));
+    for (let i = 1; existsSync(to) && !readFileSync(to).equals(text); i++) to = join(runDir(r), 'saved', `${f.replace(/\.\.\//g, '_/')}.${i}`);
+    mkdirSync(dirname(to), { recursive: true });
+    writeFileSync(to, text);
+    console.log(`⚠ ${f} looks like a file that git had only begun to write. In case it is yours, a copy is in ${rel(to)}`);
+  }
+}
+// Removes a folder in which there are only folders. It never removes a file.
+function dropEmpty(dir: string) {
+  for (const x of readdirSync(dir, { withFileTypes: true })) if (x.isDirectory()) dropEmpty(join(dir, x.name));
+  try { rmdirSync(dir); } catch { /* something is in it */ }
+}
 // The new files go first: one of them may stand where an old folder was, or the other way round.
 function putBack(files: string[]) {
   const old = files.filter(f => has('HEAD', f));
   for (const f of files.filter(x => !old.includes(x))) {
     gitTry(['rm', '-q', '--cached', '--ignore-unmatch', '--', f]);
-    if (kindOf(join(ROOT, f)) !== 'none') rmSync(join(ROOT, f), { force: true });
+    if (kindOf(join(ROOT, f)) === 'folder') dropEmpty(join(ROOT, f)); else rmSync(join(ROOT, f), { force: true });
     for (let d = dirname(join(ROOT, f)); ; d = dirname(d)) try { rmdirSync(d); } catch { break; }   // folders that are empty now
   }
   for (const f of old) gitDo(['restore', '--source=HEAD', '--staged', '--worktree', '--', f]);
@@ -3867,12 +4092,13 @@ function buildResult(t: Task, r: Run, a: Adoption): string {
   return result;
 }
 
-async function regattaAdopt(t: Task, r: Run, c: Cand): Promise<number> {
+async function regattaAdopt(ctx: Ctx, t: Task, r: Run, c: Cand): Promise<number> {
   const by = optVal('--by'), words = optVal('--words');
   let a = r.adoption;
-  if (a && a.candidate !== c.id && a.phase !== 'preparing') throw new Stop(`${a.candidate.toUpperCase()} is the adopted candidate of ${r.run} (${a.phase}). ${a.phase === 'recorded' ? '' : 'Finish that first'}`.trim());
+  const early = !!a && ['preparing', 'built'].includes(a.phase);   // the task branch and its files are as they were
+  if (a && a.candidate !== c.id && !early) throw new Stop(`${a.candidate.toUpperCase()} is the adopted candidate of ${r.run} (${a.phase}). ${a.phase === 'recorded' ? '' : 'Finish that first'}`.trim());
   if (a?.phase === 'recorded') { dropResult(r); console.log(`${label(c)} is already adopted as ${short(a.result)}. Nothing to do.`); printNext(r); return 0; }
-  if (a && a.candidate !== c.id) a = r.adoption = null;
+  if (a && a.candidate !== c.id) { a = r.adoption = null; saveRun(r); dropResult(r); }
   if (currentBranch() !== r.branch) throw new Stop(`this checkout is on ${currentBranch()}, and ${r.run} belongs to ${r.branch}`);
   const busy = unfinishedGit();
   if (busy) throw new Stop(`${busy} is not finished in this checkout. Finish or abort it first: adopt does not touch it`);
@@ -3882,45 +4108,56 @@ async function regattaAdopt(t: Task, r: Run, c: Cand): Promise<number> {
   if (!a) {
     if (r.status !== 'passed') throw new Stop(`${r.run} is ${r.status}${r.status === 'evaluating' ? ': the evaluation comes first' : ''}`);
     if (c.status !== 'passed') throw new Stop(`${label(c)} ${c.status === 'failed' ? `failed (${c.reasons.join('; ')})` : `is ${c.status}`}, so it cannot be adopted`);
-    if (!by?.trim() || !words?.trim()) throw new Stop(`choosing is up to the person: adopt ${t.id} ${label(c)} --by "<who chose>" --words "<what they said>"`);
+    if (!by?.trim() || !words?.trim()) throw new Stop(`choosing is up to the person: adopt ${t.id} ${ref(r, c)} --by "<who chose>" --words "<what they said>"`);
     if (!shaOf(c.commit!)) throw new Stop(`the commit ${short(c.commit)} of ${label(c)} is gone from this repository`);
     // Somebody may have picked the commits by hand.
     const marks = gitDo(['cherry', headOf(), c.commit!, r.baseline]).split('\n').filter(Boolean);
     const there = marks.filter(x => x.startsWith('-')).length;
     if (there && (there < marks.length || changedFiles(headOf(), c.commit!).some(f => f !== planFileOf(t)))) throw new Stop(`${there} of ${marks.length} commits of ${label(c)} are already on ${r.branch}, picked by hand. Nothing was changed: finish that by hand, or undo it and adopt again`);
-    if (!there) mustFit(t, r, headOf());
-    a = r.adoption = { candidate: c.id, by: oneLine(by), words: oneLine(words), at: nowStamp(), from: headOf(), source: c.commit!, commits: marks.length, result: there ? headOf() : null, phase: there ? 'moved' : 'preparing' };
+    mustFit(ctx, t, r, headOf(), { picked: there > 0 });
+    a = r.adoption = { candidate: c.id, by: oneLine(by), words: oneLine(words), at: nowStamp(), from: headOf(), source: c.commit!, commits: marks.length, result: there ? headOf() : null, phase: there ? 'moved' : 'preparing' };   // picked by hand: only the record is missing
     saveRun(r);
   }
-  for (let turn = 0; a.phase === 'preparing' || a.phase === 'moving'; turn++) {
+  for (let turn = 0; a.phase !== 'moved'; turn++) {
     if (turn > 3) throw new Stop(`${r.branch} keeps moving. Stop what commits to it, then run adopt again`);
     const head = headOf();
     if (a.phase === 'preparing') {
-      try { mustFit(t, r, head); a.from = head; a.result = buildResult(t, r, a); } catch (e) { r.adoption = null; saveRun(r); throw e; }
-      a.phase = 'moving'; saveRun(r);
+      try { mustFit(ctx, t, r, head); a.from = head; a.result = buildResult(t, r, a); } catch (e) { r.adoption = null; saveRun(r); throw e; }
+      a.phase = 'built'; saveRun(r);
     }
-    if (isAncestor(a.result!, head)) { a.phase = 'moved'; break; }
-    // What a cut-off fast-forward left goes first, whatever happens next: nobody else would know where it came from.
+    if (isAncestor(a.result!, head)) {
+      // In "built" it was not this command that moved the branch: somebody merged the prepared commits by hand.
+      if (a.phase === 'built') try { mustFit(ctx, t, r, head, { picked: true }); } catch (e) { r.adoption = null; saveRun(r); dropResult(r); throw e; }
+      a.phase = 'moved'; break;
+    }
     const known = !!shaOf(a.result!);
-    if (known) {
-      const { ours, foreign } = halfMoved(a.from, a.result!);
-      if (foreign.length) throw new Stop(`these files are in ${label(c)} and also have your own changes here, or git ignores them: ${foreign.join(', ')}. Nothing was overwritten. Commit or move them away, then run adopt again`);
-      // The plan or the branch may have changed since the first run. Then this adoption is over, and the branch stays as it was.
-      if (head === a.from) try { mustFit(t, r, head, ours); } catch (e) { putBack(ours); r.adoption = null; saveRun(r); dropResult(r); throw e; }
-      putBack(ours);
+    // What a cut-off fast-forward left goes first, whatever happens next: nobody else would know where it came from.
+    let left = { ours: [] as string[], unsure: [] as string[] };
+    if (known && a.phase === 'moving') {
+      const { foreign, ...rest } = halfMoved(a.from, a.result!);
+      if (foreign.length) throw new Stop(`these files are in ${label(c)} and also have your own changes here, or git ignores them: ${foreign.join(', ')}. Nothing was overwritten. Move them away, then run adopt again`);
+      left = rest;
     }
+    // The plan or the branch may have changed since the first run. Then this adoption is over, and the branch stays as it was.
+    let stop: unknown = null;
+    if (known && head === a.from) try { mustFit(ctx, t, r, head, { ours: left.ours }); } catch (e) { stop = e; }
+    setAside(r, left.unsure); putBack(left.ours);
+    if (stop) { r.adoption = null; saveRun(r); dropResult(r); throw stop; }
     if (head !== a.from || !known) { a.phase = 'preparing'; a.result = null; saveRun(r); continue; }   // the branch got other commits meanwhile: build on those
+    a.phase = 'built'; saveRun(r);
+    const way = inTheWay(a.from, a.result!);
+    if (way.length) throw new Stop(`${label(c)} has files of its own where these are now: ${way.join(', ')}. Nothing was overwritten. Move or delete them, then run adopt again`);
+    a.phase = 'moving'; saveRun(r);
     const ff = gitTry(['merge', '-q', '--ff-only', '--no-overwrite-ignore', a.result!]);
     if (headOf() !== a.result) throw new Stop(`the task branch did not move to the result: ${ff.err}\nNothing is lost. Fix what git names and run adopt again`);
     a.phase = 'moved';
   }
   saveRun(r);
-  const entry = `regatta ${r.run} · adopted ${label(c)}`;
-  const plan = readFileSync(planPath(t), 'utf8');
-  if (!plan.includes(entry)) {
+  const entry = `adopted ${label(c)}`, plan = readFileSync(planPath(t), 'utf8');
+  if (!inLedger(r, plan, entry)) {
     // The calls the candidate made become rulings of the task, so the done gate asks for a decision behind each architectural one.
     const n = Math.max(0, ...parsePlan(plan, planPath(t)).rulings.map(x => x.n));
-    addToLedger(planPath(t), `- ${nowStamp()} · ${entry} · ${a.source} as ${a.result} · by ${a.by} · "${a.words}"`, ...c.rulings.map((x, i) => `- **R${n + 1 + i}** · ${x.architectural ? 'architectural' : 'local'} · ${today()} · ${x.text}`));
+    addToLedger(planPath(t), `- ${nowStamp()} · regatta ${r.run} · ${entry} · ${a.source} as ${a.result} · by ${a.by} · "${a.words}"${signed(r)}`, ...c.rulings.map((x, i) => `- **R${n + 1 + i}** · ${x.architectural ? 'architectural' : 'local'} · ${today()} · ${x.text}`));
   }
   a.phase = 'recorded'; r.status = 'adopted'; c.status = 'adopted';
   saveRun(r);
@@ -3936,8 +4173,8 @@ async function regattaAdopt(t: Task, r: Run, c: Cand): Promise<number> {
 async function regattaCancel(t: Task, r: Run): Promise<number> {
   const a = r.adoption;
   if (a?.phase === 'recorded') throw new Stop(`${r.run} is adopted: undo it with git if you must, a cancel would not`);
-  if (a && (a.phase === 'moved' || (a.result && isAncestor(a.result, shaOf(`refs/heads/${r.branch}`) ?? a.from)))) throw new Stop(`${a.candidate.toUpperCase()} is already on ${r.branch}, only the record is missing: finish that first (${RUN} regatta adopt ${t.id} ${a.candidate.toUpperCase()})`);
-  if (a?.phase === 'moving' && currentBranch() === r.branch) putBack(halfMoved(a.from, a.result!).ours);
+  if (a && (a.phase === 'moved' || (a.result && isAncestor(a.result, shaOf(`refs/heads/${r.branch}`) ?? a.from)))) throw new Stop(`${a.candidate.toUpperCase()} is already on ${r.branch}, only the record is missing: finish that first (${RUN} regatta adopt ${t.id} ${r.run}/${a.candidate.toUpperCase()})`);
+  if (a?.phase === 'moving' && currentBranch() === r.branch) { const { ours, unsure } = halfMoved(a.from, a.result!); setAside(r, unsure); putBack(ours); }
   if (a) dropResult(r);
   if (!isOpen(r)) throw new Stop(`${r.run} is already ${r.status}`);
   const running = r.candidates.filter(c => c.status === 'running');
@@ -3970,9 +4207,11 @@ function regattaClean(t: Task): number {
       const loose = [...new Set([tip, head])].filter((x): x is string => !!x && x !== c.commit && !isAncestor(x, r.baseline) && !(c.commit && isAncestor(x, c.commit)));
       if (loose.length && !force) { kept.push(`${label(c)} of ${n} has commits that were never submitted (${loose.map(short).join(', ')}). --force removes them too`); continue; }
       if (head) doing.push({ what: `remove ${rel(dir)}${head !== tip ? ` (at ${short(head)}, on no branch)` : ''}`, run: () => { gitDo(['worktree', 'remove', dir]); rmSync(markOf(r, c.id), { force: true }); } });
-      if (tip) doing.push({ what: `delete branch ${c.branch} (${short(tip)})`, run: () => { gitTry(['worktree', 'prune']); gitDo(['branch', '-q', '-D', c.branch]); } });
+      if (tip) doing.push({ what: `delete branch ${c.branch} (${short(tip)})`, run: () => { forgetTree(dir); gitDo(['branch', '-q', '-D', c.branch]); } });
     }
-    for (const w of ['base', ...r.candidates.map(c => c.id)].map(x => `check-${x}`)) if (existsSync(treeOf(r, w))) doing.push({ what: `remove ${rel(treeOf(r, w))}`, run: () => dropCopy(r, w) });
+    const copies = ['base', ...r.candidates.map(c => c.id)].map(x => `check-${x}`);
+    if (yes) for (const w of [...copies, 'adopt']) forgetTree(treeOf(r, w));   // git still lists a copy whose folder somebody removed
+    for (const w of copies) if (existsSync(treeOf(r, w))) doing.push({ what: `remove ${rel(treeOf(r, w))}`, run: () => dropCopy(r, w) });
     if (existsSync(join(runDir(r), 'cache'))) doing.push({ what: `remove ${rel(join(runDir(r), 'cache'))}`, run: () => rmSync(join(runDir(r), 'cache'), { recursive: true, force: true }) });
   }
   if (!doing.length) console.log(`Nothing to clean for ${t.id}.`);
@@ -3997,15 +4236,15 @@ async function cmdRegatta(ctx: Ctx): Promise<number> {
     if (!r) throw new Stop(`no Regatta for ${t.id} on this machine${planOf(t).ledger.some(l => / · regatta r\d+/.test(l)) ? ' (the ledger names one: its worktrees are where it was started)' : ''}`);
     if (!['status', 'exec'].includes(what)) await settle(t, r);
     switch (what) {
-      case 'begin': return await regattaBegin(t, r, candOf(r, who));
-      case 'exec': return await regattaExec(t, r, candOf(r, who));
-      case 'submit': return await regattaSubmit(t, r, candOf(r, who));
+      case 'begin': return await regattaBegin(ctx, t, r, pick(t.id, r, who));
+      case 'exec': return await regattaExec(t, r, pick(t.id, r, who));
+      case 'submit': return await regattaSubmit(t, r, pick(t.id, r, who));
       case 'verify': return await regattaVerify(t, r);
       case 'evaluate': return await regattaEvaluate(t, r);
-      case 'resume': return await regattaResume(t, r);
-      case 'adopt': return await regattaAdopt(t, r, candOf(r, who));
+      case 'resume': return await regattaResume(ctx, t, r);
+      case 'adopt': return await regattaAdopt(ctx, t, r, pick(t.id, r, who));
       case 'cancel': return await regattaCancel(t, r);
-      default: return regattaStatus(t, r);
+      default: return regattaStatus(ctx, t, r);
     }
   } catch (e: any) {
     if (!(e instanceof Stop)) throw e;

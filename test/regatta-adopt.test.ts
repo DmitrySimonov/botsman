@@ -90,8 +90,8 @@ test('killed between two cherry-picks: the task branch is untouched, the next ru
   assert.equal(existsSync(join(p.dir, '.botsman/work/armed')), false, 'the hook ran');
   assert.deepEqual([p.git('rev-parse', 'HEAD'), manifest(p).adoption.phase], [head, 'preparing']);
   assert.equal(inTree(p, 'adopt', 'rev-list', '--count', `${manifest(p).baseline}..HEAD`), '1', 'one of two commits was picked');
-  assert.match(p.run('gate', 'done', 'ORD-01').out, /✖ adopting C02 of regatta r1 was cut off/);
-  assert.match(ok(p, 'status', 'ORD-01'), /adopting C02 was cut off \(preparing\)/);
+  assert.match(p.run('gate', 'done', 'ORD-01').out, /✖ adopting C02 of regatta r1 is not finished/);
+  assert.match(ok(p, 'status', 'ORD-01'), /adopting C02 is not finished \(preparing\)/);
   ok(p, 'adopt', 'ORD-01', 'C02');   // the yes is already recorded
   assert.equal(manifest(p).adoption.by, 'Dana');
   adopted(p, c02);
@@ -217,7 +217,7 @@ test('adopt never overwrites a file git ignores', () => {
   const { p, c02 } = decided();
   p.write('.git/info/exclude', 'src/double.mjs\n');
   p.write('src/double.mjs', 'the only copy of my notes\n');
-  assert.match(no(p, ...ADOPT), /git ignores them: src\/double\.mjs\. Nothing was overwritten/);
+  assert.match(no(p, ...ADOPT), /files of its own where these are now: src\/double\.mjs\. Nothing was overwritten/);
   assert.equal(p.read('src/double.mjs'), 'the only copy of my notes\n');
   rmSync(join(p.dir, 'src/double.mjs'));
   ok(p, ...ADOPT);
@@ -300,7 +300,7 @@ test('resume repairs what is missing and leaves finished candidates alone', () =
   p.git('worktree', 'remove', tree(p, 'c03'));
   const before = manifest(p).candidates[0];
   const out = ok(p, 'resume', 'ORD-01');
-  assert.match(out, /C01 {2}evaluating[\s\S]*C02 runs until[\s\S]*begin ORD-01 C02 --again[\s\S]*start C03/);
+  assert.match(out, /C01 {2}evaluating[\s\S]*C02 runs until[\s\S]*begin ORD-01 r1\/C02 --again[\s\S]*start C03/);
   assert.deepEqual(manifest(p).candidates[0], before);
   assert.deepEqual([inTree(p, 'c01', 'rev-parse', 'HEAD'), inTree(p, 'c02', 'rev-parse', 'HEAD')], [sha, half]);
   assert.ok(existsSync(join(tree(p, 'c02'), 'src/open.mjs')));

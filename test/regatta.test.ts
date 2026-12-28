@@ -125,7 +125,7 @@ test('candidates start from one commit, in worktrees and branches that claim not
   for (const c of ['c01', 'c02', 'c03']) { assert.equal(inTree(p, c, 'rev-parse', 'HEAD'), head); assert.equal(inTree(p, c, 'branch', '--show-current'), `regatta/ORD-01/r1/${c}`); }
   assert.match(p.read(`${RUN1}/candidates/c02.md`), /## Direction\n\nspeed\n/);
   assert.match(p.read(`${RUN1}/candidates/c03.md`), /None given/);
-  assert.doesNotMatch(p.read(`${RUN1}/candidates/c03.md`), /speed|c01|c02/);
+  assert.doesNotMatch(p.read(`${RUN1}/candidates/c03.md`).replaceAll(head, ''), /speed|c01|c02/);   // the SHA may contain "c01"
   assert.match(p.read(`${RUN1}/brief.md`), /# Brief · ORD-01/);
 
   // the claim is still the one task branch, for next, conflicts and new IDs
@@ -217,7 +217,7 @@ test('the limits hold: how many at once, how often, how long; an exclusive resou
   assert.deepEqual(manifest(p).candidates.map((c: any) => c.status), ['timed_out', 'passed', 'timed_out']);
   p.done();
 
-  const one = race({ config: c => { c.regatta.resources = [{ name: 'sandbox', exclusive: true, up: 'true' }]; } });
+  const one = race({ config: c => { c.regatta.resources = [{ name: `sandbox ${process.pid}`, exclusive: true, up: 'true' }]; } });
   ok(one, 'ORD-01'); ok(one, 'begin', 'ORD-01', 'C01');
   assert.match(no(one, 'begin', 'ORD-01', 'C02'), /at most 1 may run at once \(a resource is exclusive\)/);
   one.done();

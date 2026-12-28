@@ -37,11 +37,11 @@
 | `regatta.timeout_s` | `1800` | The time of one candidate |
 | `regatta.resources` | `null` | What the checks share besides files (below). A Regatta does not start until this is set; `[]` says nothing is shared. |
 | `regatta.setup` | empty | Run in every new worktree, for example `npm ci`. Without it, Node finds the packages of the checkout around the worktree. |
-| `regatta.checks`, `regatta.check_timeout_s` | `{}`, `600` | Checks every candidate has to pass, name → command (`"lint": "npm run lint"`), and the limit for one command |
-| `regatta.protected` | `[]` | More files a candidate must not change: lint, type and test settings, benchmark data. Exact files or folders that are in git; patterns do not work, and the start refuses a path that would protect nothing. Always protected: the plan, the tasks, the decisions, the shared tests, `.botsman/`, the skill, the workflows, tests and test helpers that exist already (unless the plan names the file in `files`), and in a `package.json` the existing `scripts` and new ones npm runs by itself (`pre…`, `post…`, `prepare`). |
+| `regatta.checks`, `regatta.check_timeout_s` | `{}`, `600` | Checks every candidate has to pass, name → command (`"lint": "npm run lint"`), and the limit for one command. A plan can add checks and cannot replace one of these. |
+| `regatta.protected` | `[]` | More files a candidate must not change: lint, type and test settings, benchmark data. Exact files or folders that are in git; patterns do not work, and the start refuses a path that would protect nothing. Always protected: the plan, the tasks, the decisions, the shared tests, `.botsman/`, the skill, the workflows, tests and test helpers that exist already (unless the plan names the file in `files`), and in a `package.json` the existing `scripts` and new ones npm runs by itself (`pre…`, `post…`, `prepare`), also in a package the candidate adds. |
 | `regatta.samples` | `5` | Runs of the metric per candidate, after one that does not count |
 | `regatta.env`, `regatta.pass_env` | `{}`, `[]` | Fixed variables for the checks, and names of variables they may read from your shell |
-| `regatta.port_base` | `41000` | Where the ports of `{port}` begin. Each open run on a machine takes the next free block of 100. |
+| `regatta.port_base` | `41000` | Where the ports of `{port}` begin. Each open run on a machine takes the next block of 100 that no other open run has, whatever their `port_base`. |
 | `github.issues`, `github.label`, `github.epic_prefix`, `github.state_prefix` | `false`, `botsman`, `epic:`, `state:` | The GitHub Issues mirror |
 | `small.plan`, `small.min_reviews`, `small.max_ac` | `false`, `1`, `3` | The short lane for `size: small` tasks: whether they need a plan, their review rounds, and the most AC one may have |
 | `claims.stale_days` | `7` | Days without a commit or pull request activity after which a claim is idle. `0` turns it off. |
@@ -96,12 +96,14 @@ A worktree gives each candidate its own files. The database, the cache, the port
 ```
 
 - `{lane}` is a name for one candidate or for the checks, such as `ord_01_r1_c02_7f3a`. The last part differs between checkouts.
-- `{slot}` is a number from 1 up, never 0, for resources that are numbered, such as `redis://localhost/{slot}`. A second run that is open at the same time counts from 11. A standard Redis has 16 databases, so its `up` then fails and says so; use `{lane}` as a key prefix if you need more.
+- `{slot}` is a number from 1 up, never 0, for resources that are numbered, such as `redis://localhost/{slot}`. A second run that is open at the same time, in any project on this machine, counts from 11. A standard Redis has 16 databases, so its `up` then fails and says so; use `{lane}` as a key prefix if you need more.
 - `{port}` to `{port+9}` are ports no other open run on this machine gets. The script checks that they are free.
 - `up` creates the resource empty, before a candidate starts and before each round of checks. `down` removes it, afterwards and also before `up`, so that something left by an interrupted run does not matter: write it so that it does not mind when there is nothing to remove. `setup` runs before `up`.
-- `exclusive` is for something that cannot be split. Candidates then run one at a time, and `up` resets it in between.
+- `exclusive` is for something that cannot be split. Candidates then run one at a time, and `up` resets it in between. The `name` stands for the thing itself on the whole machine: while one run uses it, a run in another checkout or project that lists the same name has to wait, and is told who has it. Use the same name everywhere for the same thing.
 
 The script refuses a resource that would be the same for everyone. It cannot know about one you do not list.
+
+Who has which ports, slots and exclusive resources is noted in `/tmp/botsman-<user id>/`, so it holds for all your checkouts on this machine, and not for another user, another machine or a container with a `/tmp` of its own. An agent that runs in a sandbox has to be allowed to write there.
 
 Commands get a clean environment: `PATH`, `HOME`, the user, the language and the terminal from your shell, then `regatta.env`, the resources, and a `TMPDIR` and `XDG_CACHE_HOME` of their own. Everything else in your shell stays out, also a `DATABASE_URL` that points at production. Name what the checks need in `pass_env`; its values are blanked in the logs. `HOME` is shared, so tools still find files such as `~/.npmrc`; set `HOME` in `regatta.env` to change that.
 
