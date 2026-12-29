@@ -30,7 +30,7 @@ test('a run in a fresh clone does not take the ledger of an earlier run for its 
   ok(q, 'submit', 'ORD-01', 'r2/C01', '--failed', 'none');
   ok(q, 'verify', 'ORD-01');
   evaluate(q, { candidates: { C02: fine() }, outcome: 'WINNER', recommended: 'C02', why: 'the only one' }, 0, 'r2');
-  ok(q, 'adopt', 'ORD-01', 'r2/C02', '--by', 'Dana', '--words', 'take it');
+  ok(q, 'adopt', 'ORD-01', 'r2/C02', '--by', 'Dana', '--words', 'take 2');
   assert.match(q.read(PLAN_FILE), /regatta r1 · adopted C02[\s\S]*Totals live in their own module[\s\S]*regatta r2 · adopted C02[\s\S]*\*\*R2\*\* · architectural · [\d-]+ · Totals are cached for an hour/);
   assert.match(q.run('gate', 'done', 'ORD-01').out, /architectural rulings not promoted to a decision: R1, R2/);
   p.done(); q.done();
@@ -94,10 +94,10 @@ test('adopt keeps a file that is in the way, whatever is in it; after a cut-off 
   ok(q, 'submit', 'ORD-01', 'C02', '--commit', commits(q, 'c02', { ...good(), 'src/new/b.mjs': 'b\n' }));
   ok(q, 'verify', 'ORD-01');
   evaluate(q, { candidates: { C01: fine(), C02: fine() }, outcome: 'TIE', tied: ['C01', 'C02'], why: 'the same' });
-  const by = ['--by', 'Dana', '--words', 'this one'];
+  const by = (c: string) => [c, '--by', 'Dana', '--words', `take ${c}`];
   q.write('src/old/env.local', 'mine'); q.write('src/new', 'mine');
-  assert.match(no(q, 'adopt', 'ORD-01', 'C01', ...by), /where these are now: src\/old\/env\.local\. Nothing was overwritten/);
-  assert.match(no(q, 'adopt', 'ORD-01', 'C02', ...by), /where these are now: src\/new\. Nothing was overwritten/);   // nothing was moved, so another choice is free
+  assert.match(no(q, 'adopt', 'ORD-01', ...by('C01')), /where these are now: src\/old\/env\.local\. Nothing was overwritten/);
+  assert.match(no(q, 'adopt', 'ORD-01', ...by('C02')), /where these are now: src\/new\. Nothing was overwritten/);   // nothing was moved, so another choice is free
   assert.deepEqual([q.read('src/old/env.local'), q.read('src/new'), q.read('src/old/a.mjs')], ['mine', 'mine', 'a\n']);
   rmSync(join(q.dir, 'src/new'));
   ok(q, 'adopt', 'ORD-01', 'C02');
@@ -244,7 +244,7 @@ test('no candidate starts, and none is adopted, after the plan or the task chang
 });
 
 test('a new package with an install script is found; a criterion added later is not called passed; a metric has to be a finite number', () => {
-  const p = race({ config: c => { c.regatta.samples = 1; c.regatta.candidates = 3; c.regatta.parallel = 3; }, regatta: `${REGATTA}\n- **Metric:** time · ms · lower is better · \`node scripts/time.mjs\`` });
+  const p = race({ config: c => { c.regatta.samples = 1; c.regatta.candidates = 3; c.regatta.parallel = 3; }, regatta: `${REGATTA}\n- **Metric:** time · ms · lower is better · matters from 10% · \`node scripts/time.mjs\`` });
   p.write('scripts/time.mjs', "import { existsSync } from 'node:fs'; console.log(existsSync('src/huge') ? '1e309' : '5');\n"); p.commit('metric');
   ok(p, 'ORD-01');
   candidate(p, 'c01', { ...good(), 'packages/extra/package.json': JSON.stringify({ name: 'extra', scripts: { postinstall: 'rm -rf ../../test', build: 'true' } }) });
@@ -274,7 +274,7 @@ test('a file renamed only by case is adopted, also after a cut-off, and an empty
   ok(p, 'submit', 'ORD-01', 'C02', '--failed', 'none');
   ok(p, 'verify', 'ORD-01');
   evaluate(p, { candidates: { C01: fine() }, outcome: 'WINNER', recommended: 'C01', why: 'the only one' });
-  const adopt = ['adopt', 'ORD-01', 'C01', '--by', 'Dana', '--words', 'yes'];
+  const adopt = ['adopt', 'ORD-01', 'C01', '--by', 'Dana', '--words', 'yes, C01'];
   const q = p.copy();
   ok(p, ...adopt);
   assert.deepEqual([p.git('ls-files', 'src').trim().split('\n').includes('src/foo.mjs'), p.read('src/foo.mjs').includes('bar'), p.git('status', '--porcelain').trim()], [true, true, `M ${PLAN_FILE}`]);

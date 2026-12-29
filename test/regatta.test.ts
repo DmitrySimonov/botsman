@@ -108,7 +108,7 @@ test('the baseline has to behave as the plan says: new tests fail for the named 
   broken.done();
 
   // a refactoring: everything passes before and after
-  const refactor = race({ regatta: REGATTA.replace('orders.mjs` · AC1 · baseline fails: "place is missing"', 'old.mjs` · AC1 · baseline passes').replace('- **Test:** `test/shared/old.mjs` · baseline passes\n', '') });
+  const refactor = race({ regatta: REGATTA.replace('orders.mjs` · AC1 · baseline fails: "place is missing"', 'old.mjs` · AC1 · baseline passes').replace('- **Test:** `test/shared/old.mjs` · baseline passes\n', '').replace('held by `test/shared/orders.mjs`', 'held by `test/shared/old.mjs`') });
   assert.match(ok(refactor, 'ORD-01'), /old\.mjs: passes on the baseline \(the plan says it passes\)[\s\S]*2 candidates from/);
   refactor.done();
 });
@@ -303,7 +303,7 @@ test('the evaluation follows from the checks: findings remove a candidate, a tie
 });
 
 test('a metric is measured in turns, and ranges that meet are not a difference', () => {
-  const p = race({ config: c => { c.regatta.candidates = 3; c.regatta.parallel = 3; c.regatta.samples = 3; }, regatta: `${REGATTA}\n- **Metric:** latency · ms · lower is better · \`node scripts/bench.mjs\`` });
+  const p = race({ config: c => { c.regatta.candidates = 3; c.regatta.parallel = 3; c.regatta.samples = 3; }, regatta: `${REGATTA}\n- **Metric:** latency · ms · lower is better · matters from 10% · \`node scripts/bench.mjs\`` });
   // the "benchmark" prints a number the candidate's file holds, plus a drift that grows with every run
   p.write('scripts/bench.mjs', `import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 const log = process.env.HOME + '/runs', n = existsSync(log) ? Number(readFileSync(log, 'utf8')) : 0; writeFileSync(log, String(n + 1));

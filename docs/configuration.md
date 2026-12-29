@@ -34,12 +34,15 @@
 | `verify.test_command`, `verify.timeout_s` | empty, `600` | How `evidence --run` runs one test file again, with `{file}`: `"npm test -- {file}"` |
 | `regatta.enabled` | `true` | Turns `/botsman regatta` off for the project. It never runs unless someone asks for it. |
 | `regatta.candidates`, `regatta.parallel`, `regatta.max_candidates` | `3`, `2`, `5` | How many candidates, how many at once, and the most a run may have |
-| `regatta.timeout_s` | `1800` | The time of one candidate |
+| `regatta.timeout_s`, `regatta.ideas_timeout_s` | `1800`, `1200` | The time of one candidate, and of one agent that looks for ideas |
+| `regatta.agents` | `[]` | The coding agents that may get the code of this project, such as `["claude", "codex"]`. Empty means those botsman is set up for. |
+| `regatta.programs` | `{}` | Other coding agents (below) |
+| `regatta.agents_read` | `[]` | Folders outside the project that these agents may read, such as a package cache in an unusual place |
 | `regatta.resources` | `null` | What the checks share besides files (below). A Regatta does not start until this is set; `[]` says nothing is shared. |
 | `regatta.setup` | empty | Run in every new worktree, for example `npm ci`. Without it, Node finds the packages of the checkout around the worktree. |
 | `regatta.checks`, `regatta.check_timeout_s` | `{}`, `600` | Checks every candidate has to pass, name → command (`"lint": "npm run lint"`), and the limit for one command. A plan can add checks and cannot replace one of these. |
 | `regatta.protected` | `[]` | More files a candidate must not change: lint, type and test settings, benchmark data. Exact files or folders that are in git; patterns do not work, and the start refuses a path that would protect nothing. Always protected: the plan, the tasks, the decisions, the shared tests, `.botsman/`, the skill, the workflows, tests and test helpers that exist already (unless the plan names the file in `files`), and in a `package.json` the existing `scripts` and new ones npm runs by itself (`pre…`, `post…`, `prepare`), also in a package the candidate adds. |
-| `regatta.samples` | `5` | Runs of the metric per candidate, after one that does not count |
+| `regatta.samples` | `3` | Runs of the metric per candidate, after one that does not count |
 | `regatta.env`, `regatta.pass_env` | `{}`, `[]` | Fixed variables for the checks, and names of variables they may read from your shell |
 | `regatta.port_base` | `41000` | Where the ports of `{port}` begin. Each open run on a machine takes the next block of 100 that no other open run has, whatever their `port_base`. |
 | `github.issues`, `github.label`, `github.epic_prefix`, `github.state_prefix` | `false`, `botsman`, `epic:`, `state:` | The GitHub Issues mirror |
@@ -108,6 +111,45 @@ Who has which ports, slots and exclusive resources is noted in `/tmp/botsman-<us
 Commands get a clean environment: `PATH`, `HOME`, the user, the language and the terminal from your shell, then `regatta.env`, the resources, and a `TMPDIR` and `XDG_CACHE_HOME` of their own. Everything else in your shell stays out, also a `DATABASE_URL` that points at production. Name what the checks need in `pass_env`; its values are blanked in the logs. `HOME` is shared, so tools still find files such as `~/.npmrc`; set `HOME` in `regatta.env` to change that.
 
 All checks run one at a time, in the same slot, with nothing else of the run alive, so every candidate is measured under the same conditions. A check that runs out of time is stopped with everything it started.
+
+## Other coding agents
+
+A Regatta can start coding agents that are installed on your computer and signed in there. botsman knows Claude Code and Codex. `botsman agents` lists them with their models. It installs nothing, signs in nowhere and stores no keys: each program uses its own sign-in, so the use is on your subscription or key.
+
+Another program is one record. `{model}`, `{dir}` and `{prompt}` stand for the model, the folder the agent works in and a file with its task:
+
+```json
+"regatta": {
+  "agents": ["claude", "codex", "grok"],
+  "programs": {
+    "grok": {
+      "label": "Grok Build", "by": "xAI",
+      "command": "grok", "models": "models",
+      "run": "grok --no-auto-update --sandbox workspace --always-approve --cwd {dir} -m {model} -p \"$(cat {prompt})\""
+    },
+    "opencode": {
+      "label": "OpenCode", "by": "the provider you set up in it",
+      "command": "opencode",
+      "run": "opencode run \"$(cat {prompt})\""
+    }
+  }
+}
+```
+
+These two come from the documentation of the programs, and we have not run them. Neither closes the rest of your disk by default; the check below tells you what holds on your computer. OpenCode also hands its work to a background server, which would go on after the script has stopped the command: turn that off with `opencode service set disabled true`.
+
+| Key | Meaning |
+|---|---|
+| `command`, `run`, `by` | Needed: the program, the shell command that starts it, and the company that gets the code. `run` starts in the folder of the agent, and the task also comes on its input |
+| `label` | The name shown |
+| `models` | A list of names, or the arguments that make the program print them, one per line |
+| `login` | Arguments that end with 0 when you are signed in, such as `auth status` |
+| `version` | Arguments that print the version. Default `--version` |
+| `env`, `pass_env` | Fixed variables, and names of variables it may read from your shell, such as the name of its key. Everything else stays out |
+
+**The check.** Before its first run on your computer, and after each update, a program gets a small task in an empty folder: write in it, run a program in it, read and write next to it, reach the internet and a server on this computer. One that cannot work does not take part. One that leaves its folder takes part only after `botsman agents accept`, with your words. The result and the last line-up are in `.botsman/work/agents.json`, on your computer only.
+
+**Its folder.** Each agent works in a small repository of its own under `.botsman/work/`, without the other candidates, your git folder or files git does not know. Claude Code and Codex get settings that close your home folder, except for language tools and package caches, and the internet. So `setup` has to install what the project needs, or its packages lie in `node_modules` of the checkout, which agents may read.
 
 ## The Linear mirror
 

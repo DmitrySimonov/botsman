@@ -130,7 +130,7 @@ const DEFAULT_CONFIG = {
     setup: '',                                // run in every fresh worktree: "npm ci"
     checks: {} as Record<string, string>,     // name → command: build, lint, typecheck
     check_timeout_s: 600,                     // for one command
-    samples: 5,                               // runs of the metric per candidate
+    samples: 3,                               // runs of the metric per candidate
     protected: [] as string[],                // files a candidate must not change: lint and test settings, benchmark data
     resources: null as Resource[] | null,     // what the checks share; [] says "nothing"; a run refuses to start while it is null
     env: {} as Record<string, string>,        // fixed variables for the checks
@@ -2845,8 +2845,8 @@ class Stop extends Error {}   // a reason to stop that the person should read; n
 
 // ----- the "## Regatta" section of a plan -----
 
-interface RCheck { name: string; kind: 'test' | 'check'; run: string; path: string | null; acs: number[]; baseline: 'passes' | 'fails'; reason: string }
-interface RMetric { name: string; unit: string; better: 'lower' | 'higher'; run: string }
+interface RCheck { name: string; kind: 'test' | 'check' | 'hidden' | 'compare'; run: string; path: string | null; acs: number[]; baseline: 'passes' | 'fails'; reason: string }
+interface RMetric { name: string; unit: string; better: 'lower' | 'higher'; matters: number; run: string }
 interface RSpec { exists: boolean; open: string[]; fixed: string[]; checks: RCheck[]; judge: { acs: number[]; what: string }[]; protect: string[]; metric: RMetric | null; errors: string[] }
 
 // "./a/b/" and "a/b" are the same path. Git only knows the second.
@@ -2862,14 +2862,19 @@ function regattaSpec(t: Task): RSpec {
   const known = new Set(t.ac.filter(a => !a.struck).map(a => a.n));
   const acsOf = (s: string) => [...s.matchAll(/AC(\d+)/g)].map(m => Number(m[1]));
   // An indented line goes on with the one before it. Nothing is skipped: a line that is not read would protect nothing.
-  const rows: string[] = [];
+  const rows: string[] = [], holds: { line: string; by: string[] }[] = [];
   for (const l of text.split('\n').filter(x => x.trim())) if (/^\s/.test(l) && rows.length) rows[rows.length - 1] += ` ${l.trim()}`; else rows.push(l.trimEnd());
   for (const line of rows) {
     const m = line.match(/^[-*] \*\*([^*:]+):\*\*\s+(.+)$/);
-    if (!m) { no(`cannot read "${line}". Every line starts with "- **Open:**", Fixed, Test, Check, Judge, Metric or Protect`); continue; }
+    if (!m) { no(`cannot read "${line}". Every line starts with "- **Open:**", Fixed, Test, Check, Hidden, Compare, Judge, Metric or Protect`); continue; }
     const key = m[1].toLowerCase(), rest = m[2].trim();
     if (key === 'open') { out.open.push(rest); continue; }
-    if (key === 'fixed') { out.fixed.push(rest); continue; }
+    if (key === 'fixed') {
+      const held = rest.match(/^(.*\S)\s+·\s+held by\s+(.+)$/);
+      if (!held) { no(`"${line}": a promise nobody checks gets broken. Say what holds it: "… · held by \`name of a Test, Check, Hidden or Compare line\`", or "… · held by the evaluator"`); continue; }
+      out.fixed.push(rest); holds.push({ line, by: held[2].split(',').map(x => x.trim().replace(/^`(.*)`$/, '$1')) });
+      continue;
+    }
     // Pieces between " · ", with `code` and "quotes" kept whole.
     const parts = (rest.match(/(?:`[^`]*`|"[^"]*"|[^·`"])+/g) ?? []).map(x => x.trim()).filter(Boolean);
     const code = parts.filter(x => /^`[^`]+`$/.test(x)).map(x => x.slice(1, -1));
@@ -2883,13 +2888,20 @@ function regattaSpec(t: Task): RSpec {
     }
     if (key === 'metric') {
       const better = plain[2]?.match(/^(lower|higher) is better$/)?.[1] as RMetric['better'] | undefined;
-      if (plain.length !== 3 || code.length !== 1 || !better) no(`"${line}" must be "- **Metric:** p95 latency · ms · lower is better · \`command\`", and the last line the command prints must be the number`);
+      const matters = plain[3]?.match(/^matters from (\d+(?:\.\d+)?)\s?%$/)?.[1];
+      if (plain.length !== 4 || code.length !== 1 || !better || !matters) no(`"${line}" must be "- **Metric:** p95 latency · ms · lower is better · matters from 10% · \`command\`". The last line the command prints must be the number, and a smaller difference than that decides nothing`);
       else if (out.metric) no('only one metric');
-      else out.metric = { name: plain[0], unit: plain[1], better, run: code[0] };
+      else out.metric = { name: plain[0], unit: plain[1], better, matters: Number(matters), run: code[0] };
       continue;
     }
-    if (key !== 'test' && key !== 'check') { no(`unknown line "${m[1]}": use Open, Fixed, Test, Check, Judge, Metric or Protect`); continue; }
-    const name = key === 'check' ? plain.shift() ?? '' : code[0] ?? '';
+    if (key !== 'test' && key !== 'check' && key !== 'hidden' && key !== 'compare') { no(`unknown line "${m[1]}": use Open, Fixed, Test, Check, Hidden, Compare, Judge, Metric or Protect`); continue; }
+    const name = key === 'test' ? code[0] ?? '' : plain.shift() ?? '';
+    if (key === 'compare') {
+      if (!/^[\w.-]+$/.test(name) || plain.length || code.length !== 1) no(`"${line}" must be "- **Compare:** name · \`command\`": it prints the same answers for the same inputs, and the script shows where a candidate answers differently from today's code`);
+      else if (out.checks.some(c => c.name === name)) no(`${name} is there twice`);
+      else out.checks.push({ name, kind: 'compare', run: code[0], path: null, acs: [], baseline: 'passes', reason: '' });
+      continue;
+    }
     const acs = plain.filter(x => /^AC\d+(\s*,\s*AC\d+)*$/.test(x)).flatMap(acsOf);
     const base = plain.map(x => x.match(/^baseline (passes|fails)(?::\s*"([^"]+)")?$/)).find(Boolean);
     const extra = plain.filter(x => !/^AC\d+(\s*,\s*AC\d+)*$/.test(x) && !/^baseline (passes|fails)(?::\s*"[^"]+")?$/.test(x));
@@ -2904,7 +2916,8 @@ function regattaSpec(t: Task): RSpec {
       run = CFG.verify.test_command.split('{file}').join(shq(path));
     } else {
       if (!/^[\w.-]+$/.test(name) || name === 'setup') { no(`"${name}" is not a check name (letters, digits, "-", "_", "."; not "setup")`); continue; }
-      const own = Object.hasOwn(CFG.regatta.checks, name) ? CFG.regatta.checks[name] : '';
+      const own = key === 'check' && Object.hasOwn(CFG.regatta.checks, name) ? CFG.regatta.checks[name] : '';
+      if (key === 'hidden' && Object.hasOwn(CFG.regatta.checks, name)) { no(`${name} is also the name of a check of the config (regatta.checks). Give the hidden one another name`); continue; }
       if (own && code[0] && code[0].trim() !== own.trim()) { no(`${name} is a check of the config (regatta.checks), which every candidate has to pass, so a plan cannot give it another command. Leave the command out, or give yours another name`); continue; }
       run = own || (code[0] ?? '');
       if (!run) { no(`${name}: no command here and none in config regatta.checks.${name}`); continue; }
@@ -2914,6 +2927,9 @@ function regattaSpec(t: Task): RSpec {
   }
   // The project's own checks hold for every candidate, and on the baseline unless the plan says otherwise.
   for (const [name, run] of Object.entries(CFG.regatta.checks)) if (run && !out.checks.some(c => c.name === name)) out.checks.push({ name, kind: 'check', run, path: null, acs: [], baseline: 'passes', reason: '' });
+  for (const h of holds) for (const b of h.by) if (b !== 'the evaluator' && !out.checks.some(c => c.name === b)) no(`"${h.line}": "${b}" is no Test, Check, Hidden or Compare line of this section and no check of the config`);
+  // Hidden ones run last, because their files are laid over the copy of a candidate.
+  out.checks.sort((a, b) => Number(a.kind === 'hidden') - Number(b.kind === 'hidden'));
   if (!out.open.length) no('no "- **Open:** …" line. Without a choice to make, the candidates would build the same thing: use a normal build');
   if (!out.checks.length) no('no Test and no Check line, so nothing would tell a working candidate from a broken one');
   const named = [...out.checks.flatMap(c => c.acs), ...out.judge.flatMap(j => j.acs)];
@@ -2990,12 +3006,12 @@ function unfinishedGit(): string | null {
 
 type RunStatus = 'pending' | 'running' | 'evaluating' | 'passed' | 'failed' | 'cancelled' | 'adopted' | 'done';   // done: a round of ideas
 type CandStatus = 'pending' | 'running' | 'evaluating' | 'passed' | 'failed' | 'timed_out' | 'cancelled' | 'adopted';
-interface Result { name: string; acs: number[]; pass: boolean; code: number | null; timed_out: boolean; ms: number; log: string }
+interface Result { name: string; differs?: number; acs: number[]; pass: boolean; code: number | null; timed_out: boolean; ms: number; log: string }
 interface Cand {
   id: string; slot: number; branch: string; focus: string | null; status: CandStatus; attempts: number; turn: number; started_at: string | null; deadline: string | null;
   commit: string | null; settled_at: string | null; model: string | null; usage: string | null; reasons: string[]; notes: string[]; files: string[];
   rulings: { text: string; architectural: boolean }[]; late: number; raised: boolean;
-  checks: Result[] | null; samples: number[] | null; agent: string | null; trouble: string; judged: Record<string, { pass: boolean; why: string }>; findings: { severity: string; where: string; what: string }[]; summary: string;
+  checks: Result[] | null; samples: number[] | null; agent: string | null; trouble: string; beyond?: string[]; judged: Record<string, { pass: boolean; why: string }>; findings: { severity: string; where: string; what: string }[]; summary: string;
 }
 interface Settings { parallel: number; timeout_s: number; setup: string; check_timeout_s: number; samples: number; protected: string[]; resources: Resource[]; env: Record<string, string>; pass_env: string[]; port_base: number; slot_base: number; tag: string }
 // Written before each step of `adopt`, so a run that was cut off can be picked up where it stopped.
@@ -3312,19 +3328,35 @@ async function withResources<T>(r: Run, who: string, work: (l: Lane) => Promise<
   } finally { await lower(r, l); closeLane(l); r.raised = false; saveRun(r); }
 }
 
+const allFiles = (dir: string) => (existsSync(dir) ? (readdirSync(dir, { recursive: true, withFileTypes: true }).filter(x => x.isFile() && x.name !== '.DS_Store').map(x => relative(dir, join(x.parentPath, x.name)).split(sep).join('/')).sort()) : []);
 async function checkCommit(r: Run, who: string, sha: string): Promise<{ results: Result[]; output: Map<string, string> }> {
   const results: Result[] = [], output = new Map<string, string>();
   await freshCopy(r, who, sha);   // the setup comes first, because "up" may need what it installs
+  const hidden = allFiles(join(runDir(r), 'hidden')), dir = treeOf(r, `check-${who}`);
   await withResources(r, who, async l => {
     for (const [i, c] of r.checks.entries()) {
-      const ran = await shell(c.run, { cwd: l.cwd, env: l.env, timeoutMs: r.settings.check_timeout_s * 1000 });
+      if (c.kind === 'hidden' && r.checks[i - 1]?.kind !== 'hidden') for (const f of hidden) { mkdirSync(dirname(join(l.cwd, f)), { recursive: true }); rmSync(join(l.cwd, f), { force: true }); cpSync(join(runDir(r), 'hidden', f), join(l.cwd, f)); }
+      const go = () => shell(c.run, { cwd: l.cwd, env: l.env, timeoutMs: r.settings.check_timeout_s * 1000 });
+      const ran = await go(), today = join(runDir(r), 'compare', `${c.name}.txt`), its = redact(r, ran.stdout);
+      let more = '', differs: number | undefined;
+      if (c.kind === 'compare' && ran.code === 0) {
+        if (who === 'base') { put(today, its); if (redact(r, (await go()).stdout) !== its) throw new Stop(`Compare ${c.name} prints something else each time it runs on the same code, so a difference would say nothing. Leave out what changes by itself, such as times and random numbers`); } else {
+          const mine = join(runDir(r), 'compare', `${c.name}-${who}.txt`);
+          put(mine, its);
+          const diff = gitTry(['diff', '--no-index', '--no-color', '--no-ext-diff', '-U0', today, mine]).out.split('\n').slice(4).filter(x => !x.startsWith('@@')).join('\n').trimEnd();
+          differs = Math.max(...['-', '+'].map(k => diff.split('\n').filter(x => x.startsWith(k)).length));
+          more = `\n--- against today's code: ${differs ? `${differs} line(s) differ` : 'the same'}\n${diff}\n`;
+        }
+      }
       const log = join(runDir(r), 'logs', `${who}-${String(i + 1).padStart(2, '0')}-${c.name.replace(/[^\w.-]+/g, '_')}.log`);
       const text = redact(r, ran.out);
-      put(log, `$ ${c.run}\n${text}\n${ran.timedOut ? `stopped after ${r.settings.check_timeout_s} s` : `exit ${ran.code}`}\n`);
+      put(log, `$ ${c.run}\n${text}\n${ran.timedOut ? `stopped after ${r.settings.check_timeout_s} s` : `exit ${ran.code}`}\n${more}`);
       output.set(c.name, text);
-      results.push({ name: c.name, acs: c.acs, pass: ran.code === 0, code: ran.code, timed_out: ran.timedOut, ms: ran.ms, log: rel(log) });
+      results.push({ name: c.name, ...(differs === undefined ? {} : { differs }), acs: c.acs, pass: ran.code === 0, code: ran.code, timed_out: ran.timedOut, ms: ran.ms, log: rel(log) });
     }
   });
+  // The copy of a candidate that passes stays for the evaluator: as its commit is, without the hidden files.
+  if (r.checks.some(c => c.kind === 'hidden')) { for (const f of hidden) { let x = join(homeOf(r, `check-${who}`), f); rmSync(x, { force: true }); while ((x = dirname(x)).startsWith(dir + sep) && existsSync(x) && !readdirSync(x).length) rmdirSync(x); } gitDo(['reset', '-q', '--hard'], dir); }
   return { results, output };
 }
 
@@ -3373,6 +3405,9 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   const guarded = R.protected.map(tidyPath);
   for (const c of spec.checks) if (c.path && !has('HEAD', c.path)) no.push(`${c.path} is not in the last commit. The shared tests are written and committed before the run starts`);
   for (const [f, where] of [...spec.protect.map(x => [x, 'plan, Protect']), ...guarded.map(x => [x, 'config regatta.protected'])]) if (!has('HEAD', f)) no.push(`${f} (${where}) is not in the last commit, so it would protect nothing. Write the exact path of a file or a folder: patterns such as * do not work`);
+  const secret = join(WORK_DIR, t.id, 'hidden'), hides = spec.checks.some(c => c.kind === 'hidden'), laid = hides ? allFiles(secret) : [];
+  if (hides && !laid.length) no.push(`the plan has a Hidden line, and ${rel(secret)}/ is empty. Put the files of the hidden checks there, with the paths they have in the project`);
+  for (const f of laid) if (has('HEAD', f)) no.push(`the hidden file ${f} is also in the project: give it another name`);
   const busy = unfinishedGit();
   if (busy) no.push(`${busy} is not finished in this checkout`);
   const d = dirty();
@@ -3404,6 +3439,7 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   // The same brief and plan for everyone, frozen now.
   put(join(runDir(r), 'brief.md'), quiet(briefTask(ctx, t)));
   put(join(runDir(r), 'plan.md'), quiet(readFileSync(planPath(t), 'utf8')));
+  for (const f of laid) { mkdirSync(dirname(join(runDir(r), 'hidden', f)), { recursive: true }); cpSync(join(secret, f), join(runDir(r), 'hidden', f)); }   // frozen like the plan
   saveRun(r);
   if (crew.length) remember(m => { m.last = crew.map(agentText); });
   return continueStart(t, r);
@@ -3465,6 +3501,7 @@ async function placeCandidate(t: Task, r: Run, c: Cand) {
   put(join(runDir(r), 'candidates', `${c.id}.md`), c.agent ? workOrder(t, r, c) : candidateCard(t, r, c));
 }
 
+const sayTo = (r: Run, c: Cand) => join(runDir(r), 'candidates', `${c.id}.report.json`);
 function candidateCard(t: Task, r: Run, c: Cand): string {
   const dir = treeOf(r, c.id), home = homeOf(r, c.id);
   const o = [`# Candidate ${label(c)} · ${t.id} · ${t.title}`, ''];
@@ -3472,17 +3509,18 @@ function candidateCard(t: Task, r: Run, c: Cand): string {
   o.push(`- Your branch: \`${c.branch}\`, from the baseline \`${r.baseline}\``);
   o.push(`- Brief: \`${join(runDir(r), 'brief.md')}\``);
   o.push(`- Plan: \`${join(runDir(r), 'plan.md')}\``);
-  o.push(`- Time: ${r.settings.timeout_s} s from the moment you are started. Only what is committed by then counts.`);
+  o.push(`- Time: ${r.settings.timeout_s} s from the moment you are started. Only what is committed by then counts.`, `- Your report: write it to \`${sayTo(r, c)}\``);
   o.push(`- Run tests, builds and servers like this, never directly. It gives you your own database, port, cache and temp folder:`, '', '  ```bash', `  node ${shq(SCRIPT)} regatta exec ${t.id} ${ref(r, c)} -- <command>`, '  ```', '');
   return [...o, ...terms(r, c)].join('\n');
 }
+const hiddenAcs = (r: Run) => { const n = [...new Set(r.checks.filter(x => x.kind === 'hidden').flatMap(x => x.acs))]; return n.length ? ` (${n.map(x => 'AC' + x).join(', ')})` : ''; };
 // The same terms for every candidate, whoever starts it.
 function terms(r: Run, c: Cand): string[] {
   const o: string[] = [];
   o.push('## Direction', '', c.focus ?? 'None given. Choose the approach you think is best within what is open.', '');
   o.push('## Open: yours to decide', '', ...r.open.map(x => `- ${x}`), '');
   if (r.fixed.length) o.push('## Fixed: not yours to change', '', ...r.fixed.map(x => `- ${x}`), '');
-  o.push('## You are checked by', '', ...r.checks.map(x => `- \`${x.run}\`${x.acs.length ? ` (${x.acs.map(n => 'AC' + n).join(', ')})` : ''}`), ...r.judge.map(j => `- the evaluator: ${j.acs.map(n => 'AC' + n).join(', ')} · ${j.what}`));
+  o.push('## You are checked by', '', ...r.checks.filter(x => x.kind !== 'hidden').map(x => `- \`${x.run}\`${x.acs.length ? ` (${x.acs.map(n => 'AC' + n).join(', ')})` : ''}${x.kind === 'compare' ? ': its answers are compared with those of today\'s code, and a person looks at every difference' : ''}`), ...(r.checks.some(x => x.kind === 'hidden') ? [`- hidden checks${hiddenAcs(r)}: you do not see them. They use other data than the open ones and other kinds of trouble, so build for the requirement and not for the tests`] : []), ...r.judge.map(j => `- the evaluator: ${j.acs.map(n => 'AC' + n).join(', ')} · ${j.what}`));
   if (r.metric) o.push(`- measured: ${r.metric.name} (${r.metric.unit}, ${r.metric.better} is better), \`${r.metric.run}\``);
   o.push('', '## Files you must not change', '', 'Changing one of these ends your candidate, whatever the reason.', '', ...protectedPaths(r).map(x => `- \`${x}\``), `- a test or a test helper that exists already${namedTests(r).length ? `, except ${namedTests(r).map(x => `\`${x}\``).join(', ')}, which the plan names` : ''}. New ones are fine`, '- an existing entry of `scripts` in a `package.json`, or a new one that runs before, after or at install (`pre…`, `post…`, `prepare`), also in a package you add', '');
   return o;
@@ -3637,10 +3675,17 @@ function stillAtWork(r: Run, c: Cand): number[] {
 
 async function regattaSubmit(t: Task, r: Run, c: Cand): Promise<number> {
   const failed = optVal('--failed'), late = args.includes('--timed-out');
+  // Some hosts say what an agent used only after everything else.
+  if (settled(c) && c.status !== 'cancelled' && failed === undefined && !late && !optVal('--commit') && !optVal('--report') && (optVal('--usage') || optVal('--model'))) {
+    c.usage = optVal('--usage') ?? c.usage; c.model = optVal('--model') ?? c.model; saveRun(r);
+    if (existsSync(reportFile(r))) writeReport(t, r);
+    console.log(`${label(c)}: ${[c.model, c.usage].filter(Boolean).join(', ')}`);
+    return 0;
+  }
   if (r.status !== 'running' && r.status !== 'evaluating') throw new Stop(`${r.run} is ${r.status}`);
   // A candidate whose own change breaks the setup is settled by hand, after its submission.
   if (c.status !== 'running' && !(failed && (c.status === 'pending' || (c.status === 'evaluating' && !c.checks)))) throw new Stop(`${label(c)} is ${c.status}, not running`);
-  const report = optVal('--report');
+  const report = optVal('--report') ?? (failed === undefined && !late && existsSync(sayTo(r, c)) ? sayTo(r, c) : undefined);
   let said: any = null;
   if (report) {
     try { said = JSON.parse(readFileSync(report, 'utf8')); } catch (e: any) { throw new Stop(`--report ${report}: ${e.message}`); }
@@ -3713,11 +3758,11 @@ function integrity(r: Run, c: Cand): string[] {
   if (allowed.length) c.notes.push(`changed existing tests, which the plan allows: ${allowed.join(', ')}`);
   const settings = c.files.filter(f => SETTINGS_FILE.test(f) && !hit.includes(f));
   if (settings.length) c.notes.push(`changed settings that can change what a check means: ${settings.join(', ')}`);
-  const outside = c.files.filter(f => !r.plan_files.some(p => under(f, p)));
-  if (outside.length) c.notes.push(`files outside the plan: ${outside.join(', ')}`);
   return broken;
 }
 
+// Not a fault: sometimes the better way lies outside. The person should see it.
+const beyond = (r: Run, c: Cand): string[] => { const f = c.files.filter(x => !r.plan_files.some(p => under(x, p))); return [...(f.length ? [`files the plan does not name: ${f.join(', ')}`] : []), ...(c.beyond ?? [])]; };
 async function regattaVerify(t: Task, r: Run): Promise<number> {
   const waiting = r.candidates.filter(c => !settled(c));
   if (r.status !== 'evaluating') throw new Stop(waiting.length && r.status === 'running' ? `${waiting.map(label).join(', ')} not settled yet. The checks run alone, so that nobody shares a machine, a port or a database with them` : `${r.run} is ${r.status}`);
@@ -3728,11 +3773,12 @@ async function regattaVerify(t: Task, r: Run): Promise<number> {
     console.log(`${label(c)}: checking ${short(c.commit)}`);
     const { results } = await checkCommit(r, c.id, c.commit!);
     c.checks = results;
+    c.notes.push(...results.filter(x => x.differs).map(x => `${x.name}: ${x.differs} line(s) differ from what today's code answers (${x.log}). Say of each whether it is meant`));
     const bad = results.filter(x => !x.pass);
     c.status = bad.length ? 'failed' : 'passed';
     c.reasons.push(...bad.map(x => `${x.name} ${x.timed_out ? 'ran out of time' : 'fails'} (${x.log})`));
     saveRun(r);
-    for (const x of results) console.log(`  ${x.pass ? '✓' : '✖'} ${x.name}  ${(x.ms / 1000).toFixed(1)} s`);
+    for (const x of results) console.log(`  ${x.pass ? '✓' : '✖'} ${x.name}  ${(x.ms / 1000).toFixed(1)} s${x.differs === undefined ? '' : x.differs ? `, ${x.differs} line(s) differ from today's code` : ', the same as today'}`);
   }
   if (r.metric && !measured(r) && eligible(r).length) await measure(r);
   if (!eligible(r).length) {
@@ -3784,7 +3830,8 @@ function stat(xs: number[] | null): Stat | null {
   return { median: s.length % 2 ? s[h] : s[h - 1] / 2 + s[h] / 2, min: s[0], max: s.at(-1)! };
 }
 // Two results differ only when their ranges do not meet: a gap inside the spread of the runs is not a difference.
-function versus(m: RMetric, a: Stat, b: Stat): 'better' | 'worse' | 'same' {
+function versus(m: RMetric, a: Stat, b: Stat): 'better' | 'worse' | 'same' | 'small' {
+  if ((a.max < b.min || a.min > b.max) && Math.abs(a.median - b.median) * 100 < (m.matters ?? 0) * Math.max(Math.abs(a.median), Math.abs(b.median))) return 'small';
   if (a.max < b.min) return m.better === 'lower' ? 'better' : 'worse';
   if (a.min > b.max) return m.better === 'higher' ? 'better' : 'worse';
   return 'same';
@@ -3795,7 +3842,7 @@ function metricLines(r: Run): string[] {
   const m = r.metric;
   if (!m) return [];
   const base = stat(r.baseline_samples), rows = eligible(r).map(c => ({ c, s: stat(c.samples)! })).filter(x => x.s);
-  const say = { better: 'measurably better', worse: 'measurably worse', same: 'no measurable difference' };
+  const say = { better: 'measurably better', worse: 'measurably worse', same: 'no measurable difference', small: `a difference, but less than the ${m.matters}% that count` };
   const out = rows.flatMap(x => (base ? [`${label(x.c)} against the baseline: ${say[versus(m, x.s, base)]}`] : []));
   for (let i = 0; i < rows.length; i++) for (let j = i + 1; j < rows.length; j++) out.push(`${label(rows[i].c)} against ${label(rows[j].c)}: ${say[versus(m, rows[i].s, rows[j].s)]}`);
   return out;
@@ -3812,11 +3859,11 @@ function evaluationPack(t: Task, r: Run): string {
   for (const c of eligible(r)) {
     o.push(`## ${label(c)}`, '', `- Commit \`${c.commit}\`, checked out in \`${homeOf(r, `check-${c.id}`)}\``, `- Diff: \`git diff ${r.baseline} ${c.commit}\``, `- Checks: ${c.checks!.map(x => `${x.name} ${x.pass ? 'pass' : 'fail'}`).join(', ')}`);
     if (r.metric) o.push(`- ${r.metric.name}: ${statText(r.metric, stat(c.samples))}`);
-    o.push(...c.rulings.map(x => `- Its own call (${x.architectural ? 'architectural' : 'local'}): ${x.text}`), ...c.notes.map(n => `- Look at: ${n}`), '', '```', gitDo(['diff', '--stat', r.baseline, c.commit!]).trimEnd(), '```', '');
+    o.push(...c.rulings.map(x => `- Its own call (${x.architectural ? 'architectural' : 'local'}): ${x.text}`), ...c.notes.map(n => `- Look at: ${n}`), ...beyond(r, c).map(x => `- Beyond the task: ${x}`), '', '```', gitDo(['diff', '--stat', r.baseline, c.commit!]).trimEnd(), '```', '');
   }
   const m = metricLines(r);
-  if (m.length) o.push(`## ${r.metric!.name}`, '', `Median (lowest–highest) of ${r.settings.samples} runs, ${r.metric!.better} is better. When the ranges meet, the difference is not measurable and must not decide.`, '', `- Baseline: ${statText(r.metric!, stat(r.baseline_samples))}`, ...m.map(x => `- ${x}`), '');
-  o.push('## Your answer', '', 'Each entry of "candidates" names the commit it is about, exactly like this:', '', '```json', '{', '  "candidates": {', eligible(r).map(c => `    "${label(c)}": { "commit": "${c.commit}", "summary": "…", "ac": {}, "findings": [] }`).join(',\n'), '  }', '}', '```', '');
+  if (m.length) o.push(`## ${r.metric!.name}`, '', `Median (lowest–highest) of ${r.settings.samples} runs, ${r.metric!.better} is better. When the ranges meet, the difference is not measurable, and one below ${r.metric!.matters ?? 0}% does not count: neither may decide.`, '', `- Baseline: ${statText(r.metric!, stat(r.baseline_samples))}`, ...m.map(x => `- ${x}`), '');
+  o.push('## Your answer', '', 'Each entry of "candidates" names the commit it is about, exactly like this:', '', '```json', '{', '  "candidates": {', eligible(r).map(c => `    "${label(c)}": { "commit": "${c.commit}", "summary": "…", "ac": {}, "findings": [], "beyond": [] }`).join(',\n'), '  }', '}', '```', '');
   o.push(...languageRules());
   return o.join('\n');
 }
@@ -3841,6 +3888,7 @@ async function regattaEvaluate(t: Task, r: Run): Promise<number> {
     if (typeof v.summary !== 'string' || !v.summary.trim()) no.push(`${label(c)}: no summary`);
     for (const ac of judged) { const x = v.ac?.[ac]; if (typeof x?.pass !== 'boolean' || typeof x.why !== 'string' || !x.why.trim()) no.push(`${label(c)}: ${ac} needs { "pass": true or false, "why": "…" }`); else if (!x.pass) out.add(c); }
     if (!Array.isArray(v.findings ?? [])) { no.push(`${label(c)}: "findings" must be a list`); continue; }
+    if (!Array.isArray(v.beyond ?? []) || (v.beyond ?? []).some((x: any) => typeof x !== 'string' || !x.trim())) no.push(`${label(c)}: "beyond" must be a list of texts`);
     for (const f of v.findings ?? []) { if (!['blocking', 'minor'].includes(f?.severity) || typeof f.where !== 'string' || typeof f.what !== 'string' || !f.where || !f.what) no.push(`${label(c)}: a finding needs severity (blocking or minor), where and what`); else if (f.severity === 'blocking') out.add(c); }
   }
   const left = passed.filter(c => !out.has(c)).map(label);
@@ -3853,7 +3901,7 @@ async function regattaEvaluate(t: Task, r: Run): Promise<number> {
   if (no.length) { for (const m of no) console.log(`✖ ${m}`); console.log('\nevaluation not recorded'); return 1; }
   for (const c of passed) {
     const v = by.get(label(c));
-    c.summary = oneLine(v.summary); c.findings = (v.findings ?? []).map((f: any) => ({ severity: f.severity, where: oneLine(f.where), what: oneLine(f.what) }));
+    c.summary = oneLine(v.summary); c.beyond = (v.beyond ?? []).map((x: string) => oneLine(x)); c.findings = (v.findings ?? []).map((f: any) => ({ severity: f.severity, where: oneLine(f.where), what: oneLine(f.what) }));
     c.judged = Object.fromEntries(judged.map(ac => [ac, { pass: v.ac[ac].pass, why: oneLine(v.ac[ac].why) }]));
     if (out.has(c)) { c.status = 'failed'; c.reasons.push(...Object.entries(c.judged).filter(([, x]) => !x.pass).map(([ac, x]) => `${ac}: ${x.why}`), ...c.findings.filter(f => f.severity === 'blocking').map(f => `${f.where}: ${f.what}`)); }
   }
@@ -3929,8 +3977,8 @@ function writeReport(t: Task, r: Run) {
   const later = now.flatMap(a => { const was = acs.find(x => x.n === a.n); return !was ? [`AC${a.n} was added after the run started, so nobody checked it.`] : was.text !== a.text.replace(/\n/g, ' / ') ? [`AC${a.n} was changed after the run started: the results are for its old text.`] : []; });
   o.push('', '## Acceptance criteria', '', `| AC | ${r.candidates.map(label).join(' | ')} |`, `|---|${r.candidates.map(() => '---').join('|')}|`, ...acs.map(a => `| AC${a.n} | ${r.candidates.map(c => acResult(r, c, a.n)).join(' | ')} |`), ...(later.length ? ['', ...later.map(x => `- ${x}`)] : []));
   o.push('', '## Checks', '', `| Check | Baseline | ${r.candidates.map(label).join(' | ')} |`, `|---|---|${r.candidates.map(() => '---').join('|')}|`);
-  const cell = (x: Result | undefined) => (x ? `[${x.pass ? 'pass' : x.timed_out ? 'time out' : 'fail'}](logs/${basename(x.log)})` : '—');
-  for (const k of r.checks) o.push(`| ${esc(k.name)} | ${cell(r.baseline_checks?.find(x => x.name === k.name))} | ${r.candidates.map(c => cell(c.checks?.find(x => x.name === k.name))).join(' | ')} |`);
+  const cell = (x: Result | undefined) => (x ? `[${x.differs !== undefined && x.pass ? (x.differs ? `${x.differs} differ` : 'same') : x.pass ? 'pass' : x.timed_out ? 'time out' : 'fail'}](logs/${basename(x.log)})` : '—');
+  for (const k of r.checks) o.push(`| ${esc(k.name)}${k.kind === 'hidden' ? ' (hidden)' : ''} | ${cell(r.baseline_checks?.find(x => x.name === k.name))} | ${r.candidates.map(c => cell(c.checks?.find(x => x.name === k.name))).join(' | ')} |`);
   o.push('', '## Candidates', '');
   for (const c of r.candidates) {
     o.push(`### ${label(c)} · ${c.status}`, '');
@@ -3939,6 +3987,8 @@ function writeReport(t: Task, r: Run) {
     if (c.trouble) o.push(`- Its agent ended with an error: ${c.trouble}`);
     o.push(...c.reasons.map(x => `- Out: ${x}`), ...c.notes.map(x => `- Note: ${x}`), ...c.findings.map(f => `- [${f.severity}] ${f.where}: ${f.what}`), ...Object.entries(c.judged).map(([ac, x]) => `- ${ac} ${x.pass ? 'pass' : 'fail'}: ${x.why}`), '');
   }
+  const more = r.candidates.filter(c => c.commit).flatMap(c => beyond(r, c).map(x => `- ${label(c)}: ${x}`));
+  if (more.length) o.push('## Done beyond the task', '', ...more, '');
   if (r.alerts.length) o.push('## Worth knowing', '', ...r.alerts.map(a => `- ${a}`), '');
   if (r.adoption?.phase === 'recorded') o.push('## Adopted', '', `${r.adoption.candidate.toUpperCase()} as \`${r.adoption.result}\`, chosen by ${r.adoption.by} on ${r.adoption.at}: "${r.adoption.words}"`, '');
   put(reportFile(r), o.join('\n').trimEnd() + `\n\n${stamp(r)}\n`);
@@ -3958,6 +4008,7 @@ function nextSteps(r: Run): string[] {
   }
   if (r.status === 'evaluating') out.push(!verified(r) || !existsSync(packFile(r)) ? `run the checks: ${at} verify ${id}` : `give evaluation-pack.md to a botsman-evaluator, then: ${at} evaluate ${id} --file FILE`);
   if (r.status === 'passed') out.push(`show the report and ask which one to take, if any: ${at} adopt ${id} ${r.run}/${r.recommended ?? r.tied[0]} --by WHO --words TEXT, or ${at} cancel ${id}`);
+  if (r.status === 'adopted' && r.checks.some(c => c.kind === 'hidden')) out.push(`the hidden checks have done their work: put the files of ${rel(join(runDir(r), 'hidden'))}/ into the project as ordinary tests`);
   if (r.status === 'adopted') out.push(`evidence under each AC, then ${RUN} review-pack ${id} and the full review rounds of a build, then the done gate`);
   if (r.status === 'failed') out.push('nothing to adopt. Another run, a changed plan or a normal build is the person\'s choice');
   return out;
@@ -4124,6 +4175,11 @@ function buildResult(t: Task, r: Run, a: Adoption): string {
   return result;
 }
 
+// By its number, or by the name of its agent when only one candidate has it.
+function namedBy(r: Run, c: Cand, words: string): boolean {
+  const names = (x: Cand) => (x.agent ?? '').toLowerCase().split(/[^a-z]+/).filter(y => y.length > 2), text = words.toLowerCase();
+  return new RegExp(`(?<![0-9])0*${Number(c.id.slice(1))}(?![0-9])`).test(text) || names(c).some(n => text.includes(n) && r.candidates.every(x => x === c || !names(x).includes(n)));
+}
 async function regattaAdopt(ctx: Ctx, t: Task, r: Run, c: Cand): Promise<number> {
   const by = optVal('--by'), words = optVal('--words');
   let a = r.adoption;
@@ -4141,6 +4197,7 @@ async function regattaAdopt(ctx: Ctx, t: Task, r: Run, c: Cand): Promise<number>
     if (r.status !== 'passed') throw new Stop(`${r.run} is ${r.status}${r.status === 'evaluating' ? ': the evaluation comes first' : ''}`);
     if (c.status !== 'passed') throw new Stop(`${label(c)} ${c.status === 'failed' ? `failed (${c.reasons.join('; ')})` : `is ${c.status}`}, so it cannot be adopted`);
     if (!by?.trim() || !words?.trim()) throw new Stop(`choosing is up to the person: adopt ${t.id} ${ref(r, c)} --by "<who chose>" --words "<what they said>"`);
+    if (!namedBy(r, c, words)) throw new Stop(`"${oneLine(words)}" does not say which candidate: a yes to a comparison is not a choice. Ask "Which one do you take: ${eligible(r).map(label).join(', ')} or none?", and record the answer that names ${label(c)}`);
     if (!shaOf(c.commit!)) throw new Stop(`the commit ${short(c.commit)} of ${label(c)} is gone from this repository`);
     // Somebody may have picked the commits by hand.
     const marks = gitDo(['cherry', headOf(), c.commit!, r.baseline]).split('\n').filter(Boolean);
@@ -4326,7 +4383,7 @@ const runner = (r: Run) => { const pid = lockHolder(runnerLock(r)); return pid &
 async function letWork(r: Run, c: Cand, crew: Crew): Promise<{ said: Said; stopped: string }> {
   const p = crew.agent.program, files = deskOf(r, c), copy = realpathSync(copyOf(r, c));   // a sandbox compares real paths
   // The others may come later than this one starts.
-  const beside = [...r.candidates.filter(x => x !== c).map(x => join(dirname(copy), x.id)), ...['worktrees', 'candidates', 'agents', 'logs', 'cache', 'ready', 'manifest.json', 'evaluation-pack.md', 'evaluation.json', 'report.md'].map(x => join(dirname(dirname(copy)), x))];
+  const beside = [...r.candidates.filter(x => x !== c).map(x => join(dirname(copy), x.id)), ...['worktrees', 'candidates', 'agents', 'logs', 'hidden', 'compare', 'cache', 'ready', 'manifest.json', 'evaluation-pack.md', 'evaluation.json', 'report.md'].map(x => join(dirname(dirname(copy)), x))];
   put(join(files, 'prompt.md'), `${c.attempts > 1 ? 'An earlier start of you was cut off. What it left is in your folder: read it with "git status" and "git diff", and go on from there.\n\n' : ''}${readFileSync(join(runDir(r), 'candidates', `${c.id}.md`), 'utf8')}`);
   const { ran, stopped } = await whileAtWork(r, c, (l, limit) => {
     const env = { ...agentEnv(p), ...l.env, XDG_CACHE_HOME: join(l.env.TMPDIR!, 'cache'), ...(crew.agent.name === 'claude' ? { CLAUDE_CODE_TMPDIR: l.env.TMPDIR } : {}) };
@@ -4793,6 +4850,7 @@ async function lineup(text: string): Promise<Crew[]> {
     if (!a) no.push(`there is no agent called "${w.name}". Known: ${Object.keys(programs()).join(', ')}, and more in config regatta.programs`);
     else if (a.state !== 'ready') no.push(`${a.program.label} ${a.state === 'missing' ? 'is not installed on this computer' : `cannot be used: ${a.why}`}`);
     else if (!a.allowed) no.push(`${a.name} is not among the agents that may get the code of this project (${allowedAgents().join(', ') || 'none'}). Its code would go to ${a.program.by}: ask the person, then add "${a.name}" to config regatta.agents and commit that`);
+    else if (!w.model && CFG.regatta.programs[w.name]?.run?.includes('{model}')) no.push(`name a model of ${a.program.label}: ${w.name}:${a.models[0] ?? '<model>'}${a.models.length > 1 ? `, or ${a.models.slice(1).join(', ')}` : ''}`);
     else if (w.model && a.listed && !a.models.includes(w.model)) no.push(`${a.program.label} has no model "${w.model}". It has: ${a.models.join(', ')}`);
   }
   if (!want.length) no.push('name the agents, for example --with claude:opus,codex');
@@ -4803,7 +4861,7 @@ async function lineup(text: string): Promise<Crew[]> {
 async function mustFitIn(as: Agent[]) {
   const fresh = [...new Set(as)].filter(a => !a.exam);
   if (fresh.length) console.log(`checking the fence of ${fresh.map(a => a.program.label).join(' and ')} in an empty folder`);
-  await Promise.all(fresh.map(examine));
+  await Promise.all(fresh.map(a => examine(a)));
   const no = [...new Set(as)].filter(a => !fits(a)).map(a => (a.exam!.works ? `${a.program.label} ${reach(a.exam!)}, so it could see or change the work of the others and the person's own. Leave it out, or ask the person and record their yes: ${RUN} agents accept ${a.name} --by … --words …` : `${a.program.label} did not pass its check: ${a.exam!.why}`));
   if (no.length) throw new Stop(no.join('\n'));
 }
@@ -4827,7 +4885,7 @@ async function cmdAgents(): Promise<number> {
     if (what === 'check') {
       const todo = as.filter(a => a.state === 'ready');
       for (const a of as.filter(x => names.includes(x.name) && x.state !== 'ready')) console.log(`${a.program.label}: ${a.state === 'missing' ? 'not installed' : a.why}`);
-      await Promise.all(todo.map(examine));
+      await Promise.all(todo.map(a => examine(a)));
       if (JSON_OUT) emit('agents check', { agents: todo.map(a => ({ name: a.name, version: a.version, check: a.exam, usable: fits(a) })) });
       else for (const a of todo) console.log(`${a.program.label} ${a.version}: ${examText(a)}`);
       return todo.length && todo.every(fits) ? 0 : 1;

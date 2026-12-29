@@ -22,7 +22,7 @@ For intake, task work and agent dispatch, read [orchestration.md](references/orc
 | `/botsman add [EPIC] <title>` | [references/work.md](references/work.md#add-epic-title) |
 | `/botsman next [area]` · `take <TASK> [--take-over]` · `done <TASK>` | [references/work.md](references/work.md) |
 | `/botsman build <TASK>` | [references/build.md](references/build.md) |
-| `/botsman regatta <TASK> [--candidates N]` · `regatta status` · `resume` · `adopt <TASK> <C>` · `cancel` · `clean` (several candidates for one task; only when the person asks for it or agrees) | [references/regatta.md](references/regatta.md) |
+| `/botsman regatta <TASK> [--candidates N]` · `regatta ideas <TASK>` · `regatta status` · `resume` · `adopt <TASK> <C>` · `cancel` · `clean` (several agents look for a way, or build candidates for one task, also with other coding agents of this computer; only when the person asks for it or agrees) | [references/regatta.md](references/regatta.md) |
 | `/botsman verify <EPIC> [--gaps]` | [references/verify.md](references/verify.md) |
 | `/botsman decide <ID>` | [references/decide.md](references/decide.md) |
 | `/botsman ask` · `/botsman answer <Q>` | [references/questions.md](references/questions.md) |
@@ -47,7 +47,8 @@ With no command, or a request in plain words, pick the command that fits and say
 | `epic add "Title" [--prefix] [--depends-on] [--groups] [--modules]` | One new epic from the template with the next free epic ID |
 | `brief <TASK\|EPIC>` · `review-pack <TASK>` · `pr-body <TASK>` | Files the agents read (`.botsman/work/<ID>/`), and the PR body |
 | `approve <TASK> --by "<name>" --words "<what they said>"` | Records the person's yes to this version of the plan. Only after they gave it |
-| `regatta <TASK>` · `regatta <begin\|submit\|verify\|evaluate\|status\|resume\|adopt\|cancel\|clean> <TASK> …` | The deterministic half of a Regatta: baseline, worktrees, checks, report, adoption |
+| `agents` · `agents <check\|accept>` | The coding agents on this computer: models, what their fence holds, a line-up to propose |
+| `regatta <TASK>` · `regatta <ideas\|run\|begin\|submit\|verify\|evaluate\|status\|resume\|adopt\|cancel\|clean> <TASK> …` | The deterministic half of a Regatta: baseline, worktrees, checks, report, adoption |
 | `ledger <TASK> …` | The build ledger and its rulings (in the plan file) |
 | `conflicts [TASK]` | Files and modules shared with work in flight |
 | `next-id` · `reserve` · `stage-list` · `stage-apply` | IDs and staging for parallel breakdown |
@@ -56,7 +57,7 @@ With no command, or a request in plain words, pick the command that fits and say
 | `init` · `uninstall` · `version` | Set botsman up in a project or update it (`npx botsman@latest init [--update]`), take it out again, print the script version. Run them only when the person asks. |
 | `sync linear` · `sync github` | Reserved for the repository's mirrors (Linear, GitHub Issues). Agents must never run them without `--dry-run`. The separate `/botsman sync` command reconciles local docs. |
 
-`check`, `next`, `show`, `epic`, `gate`, `conflicts`, `add`, `inbox`, `intake`, `criteria`, `evidence`, `board` and `regatta status` take `--json` (each output carries `schema`); `botsman json` prints every task with its computed state. Use them when you need a value, not a summary.
+`check`, `next`, `show`, `epic`, `gate`, `conflicts`, `add`, `inbox`, `intake`, `criteria`, `evidence`, `board`, `agents` and `regatta status` take `--json` (each output carries `schema`); `botsman json` prints every task with its computed state. Use them when you need a value, not a summary.
 
 Settings are in `.botsman/config.json` (committed). A key that is missing means its default, and every gate is on by default. `botsman config` prints the merged settings, including the model for each agent role.
 

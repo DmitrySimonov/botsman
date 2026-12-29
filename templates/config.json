@@ -72,7 +72,7 @@
     "setup": "",
     "checks": {},
     "check_timeout_s": 600,
-    "samples": 5,
+    "samples": 3,
     "protected": [],
     "resources": null,
     "env": {},

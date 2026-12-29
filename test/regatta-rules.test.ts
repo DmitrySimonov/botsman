@@ -138,7 +138,7 @@ test('the evaluator tries things in the clean copy with resources of its own; a 
   const p = race({ config: c => {
     c.regatta.pass_env = ['TOKEN', 'TOKEN_LONG']; c.regatta.samples = 1;
     c.regatta.resources = [{ name: 'db', env: { DB: '{lane}' }, up: 'echo up >> ../../log', down: 'echo down >> ../../log' }];
-  }, regatta: `${REGATTA}\n- **Metric:** time · ms · lower is better · \`node scripts/time.mjs\`` });
+  }, regatta: `${REGATTA}\n- **Metric:** time · ms · lower is better · matters from 10% · \`node scripts/time.mjs\`` });
   p.write('scripts/time.mjs', "import { existsSync } from 'node:fs'; console.log(existsSync('src/leak') ? 'token ' + process.env.TOKEN_LONG : 5);\n"); p.commit('metric');
   const env = { ...ENV, TOKEN: 'abcd', TOKEN_LONG: 'abcd-and-more', DB: 'mine' };
   const run = (...a: string[]) => { const r = spawnSync(process.execPath, ['tools/botsman/botsman.mts', 'regatta', ...a], { cwd: p.dir, env, encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return r.stdout; };

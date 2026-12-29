@@ -16,7 +16,7 @@ const OLD_TEST = `const m = await import('../../src/orders.mjs');
 if (m.version !== 1) { console.error('version is gone'); process.exit(1); }
 `;
 export const REGATTA = `- **Open:** how the total is computed
-- **Fixed:** the name and the shape of \`place\`
+- **Fixed:** the name and the shape of \`place\` · held by \`test/shared/orders.mjs\`, the evaluator
 - **Test:** \`test/shared/orders.mjs\` · AC1 · baseline fails: "place is missing"
 - **Test:** \`test/shared/old.mjs\` · baseline passes
 - **Judge:** AC2 · nothing is saved when a line fails`;

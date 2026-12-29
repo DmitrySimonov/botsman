@@ -10,6 +10,10 @@ Versions follow semantic versioning. The format of the project files and of the 
   - Databases, caches, ports and the environment of the checks are separated, not only the files. A run does not start until config `regatta.resources` says what the checks share.
   - `regatta adopt` can be interrupted at any point and run again without losing work or picking a commit twice.
   - Nothing carries over by accident: commands, verdicts and ledger entries belong to one run and its commits, and the plan, the task, the recorded yes and the gates are checked again before a candidate starts and before one is adopted.
+  - The script can start the agents itself, and mix them: `botsman agents` finds the coding agents on your computer (Claude Code and Codex, and others with a record in config `regatta.programs`), checks in an empty folder that they stay inside, and proposes a line-up. `regatta <TASK> --with claude:opus,codex` and `regatta run` do the rest. Only agents on the project's list get its code.
+  - `regatta ideas`: before there is a plan, several agents look for a way to solve the task and try it out.
+  - Hidden checks, a comparison of old and new answers (`Compare`), a metric that says from which difference it matters, and promises (`Fixed`) that name what holds them.
+  - A choice counts only when its words name the candidate.
   - Two agent roles, `botsman-candidate` and `botsman-evaluator`, and the config section `regatta`.
 - **`approve`**: records a person's yes to one version of a plan, in the ledger. `gate plan` names it, and warns when the plan or the task text changed since. A plan without a recorded yes passes the gate as before.
 

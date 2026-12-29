@@ -21,13 +21,15 @@ The same questions for each, in the same order, before you compare:
 - **Requirements.** Every criterion under "Yours to judge": does this code meet it? Read the code and its tests. A verdict needs a reason with a file and line.
 - **What is fixed.** Contracts, decided rules, scope. A breach is blocking.
 - **Correctness and security.** Failure paths, retries, concurrent calls, empty and extreme inputs, what must stay unchanged. The shared tests passed; look for what they do not cover. Try it when reading does not settle it, always with the `regatta exec` command from the pack: it runs in the candidate's copy, with a database and a port of its own. A command you run directly could reach the person's own. Leave the copy as you found it.
+- **What was done beyond the task.** Not a fault: sometimes the better way lies outside. Say what it is and what it means for the project, under `beyond`. It is a finding only when it breaks something.
+- **Different answers.** When the pack says that a candidate answers differently from today's code, read every difference and say in the summary whether it is meant: an old error put right, a new one, or a change nobody asked for. Only the last two are findings.
 - **The checks.** Files under "Look at" can change what a check means. A loosened rule or a test that no longer tests is blocking.
 
 `blocking` is for a requirement not met, a broken contract or rule, a security or data error. Everything else is `minor`.
 
 ## Then compare those without a blocking finding
 
-- The task's metric, when there is one. The pack says which differences are measurable. One that is not measurable does not decide.
+- The task's metric, when there is one. The pack says which differences are measurable. One that is not measurable, or smaller than the plan says matters, does not decide.
 - Behaviour in edge cases, clarity, fit with the code around it, the size of the change and what it costs to maintain.
 
 Name what decided it, in things a reader can see in the diffs. Do not add up scores: a sum of impressions is still an impression.
@@ -49,7 +51,8 @@ End with exactly this JSON, and nothing after it. One entry for each candidate i
       "commit": "<the full commit of C01, from the pack>",
       "summary": "<one or two sentences: the approach, its strength, its cost>",
       "ac": { "AC3": { "pass": true, "why": "<file:line and what it does>" } },
-      "findings": [{ "severity": "blocking", "where": "<file:line>", "what": "<what goes wrong, and when>" }]
+      "findings": [{ "severity": "blocking", "where": "<file:line>", "what": "<what goes wrong, and when>" }],
+      "beyond": ["<something it does that the task did not ask for>"]
     }
   },
   "outcome": "WINNER",
