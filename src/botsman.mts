@@ -130,7 +130,7 @@ const DEFAULT_CONFIG = {
     setup: '',                                // run in every fresh worktree: "npm ci"
     checks: {} as Record<string, string>,     // name → command: build, lint, typecheck
     check_timeout_s: 600,                     // for one command
-    samples: 3,                               // runs of the metric per candidate
+    samples: 5,                               // runs of the metric per candidate at most; three when they settle it
     protected: [] as string[],                // files a candidate must not change: lint and test settings, benchmark data
     resources: null as Resource[] | null,     // what the checks share; [] says "nothing"; a run refuses to start while it is null
     env: {} as Record<string, string>,        // fixed variables for the checks
@@ -2891,6 +2891,7 @@ function regattaSpec(t: Task): RSpec {
       const matters = plain[3]?.match(/^matters from (\d+(?:\.\d+)?)\s?%$/)?.[1];
       if (plain.length !== 4 || code.length !== 1 || !better || !matters) no(`"${line}" must be "- **Metric:** p95 latency · ms · lower is better · matters from 10% · \`command\`". The last line the command prints must be the number, and a smaller difference than that decides nothing`);
       else if (out.metric) no('only one metric');
+      else if (better === 'lower' && Number(matters) >= 100) no(`"${line}": nothing gets 100% lower. Say from which share of today's value a difference matters, such as 10%`);
       else out.metric = { name: plain[0], unit: plain[1], better, matters: Number(matters), run: code[0] };
       continue;
     }
@@ -3011,7 +3012,7 @@ interface Cand {
   id: string; slot: number; branch: string; focus: string | null; status: CandStatus; attempts: number; turn: number; started_at: string | null; deadline: string | null;
   commit: string | null; settled_at: string | null; model: string | null; usage: string | null; reasons: string[]; notes: string[]; files: string[];
   rulings: { text: string; architectural: boolean }[]; late: number; raised: boolean;
-  checks: Result[] | null; samples: number[] | null; agent: string | null; trouble: string; beyond?: string[]; judged: Record<string, { pass: boolean; why: string }>; findings: { severity: string; where: string; what: string }[]; summary: string;
+  checks: Result[] | null; samples: number[] | null; agent: string | null; trouble: string; beyond?: string[]; concerns?: string[]; judged: Record<string, { pass: boolean; why: string }>; findings: { severity: string; where: string; what: string }[]; summary: string;
 }
 interface Settings { parallel: number; timeout_s: number; setup: string; check_timeout_s: number; samples: number; protected: string[]; resources: Resource[]; env: Record<string, string>; pass_env: string[]; port_base: number; slot_base: number; tag: string }
 // Written before each step of `adopt`, so a run that was cut off can be picked up where it stopped.
@@ -3212,14 +3213,15 @@ function shell(line: string, o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs
       if (c.pid) groups.delete(c.pid);
       resolve({ code: timedOut ? null : code, ms: Date.now() - t0, timedOut, out, stdout });
     };
-    c.stdout?.setEncoding('utf8').on('data', (x: string) => { out = (out + x).slice(-4e6); stdout = (stdout + x).slice(-4e6); });
-    c.stderr?.setEncoding('utf8').on('data', (x: string) => { out = (out + x).slice(-4e6); });
+    c.stdout?.setEncoding('utf8').on('data', (x: string) => { out = (out + x).slice(-KEEP); stdout = (stdout + x).slice(-KEEP); });
+    c.stderr?.setEncoding('utf8').on('data', (x: string) => { out = (out + x).slice(-KEEP); });
     c.stdio[3]?.on('error', () => { /* the command ended first */ });
     c.on('error', e => { out += e.message; finish(); });
     c.on('exit', x => { code = x; if (c.pid) killGroup(c.pid); late = setTimeout(finish, 2000); });   // a process that left the group may still hold the pipe
     c.on('close', finish);
   });
 }
+const KEEP = 4_000_000;   // characters of output
 const tail = (s: string, n = 15) => s.trim().split('\n').slice(-n).join('\n');
 
 // A lane is the environment one command runs in: a slot number for ports, a name for databases, its own temp and cache
@@ -3329,26 +3331,54 @@ async function withResources<T>(r: Run, who: string, work: (l: Lane) => Promise<
 }
 
 const allFiles = (dir: string) => (existsSync(dir) ? (readdirSync(dir, { recursive: true, withFileTypes: true }).filter(x => x.isFile() && x.name !== '.DS_Store').map(x => relative(dir, join(x.parentPath, x.name)).split(sep).join('/')).sort()) : []);
+// The first link on the way to a file in a copy. Behind it lies something that is not the copy.
+function linkOn(at: string, f: string): string | null {
+  const parts = f.split('/').slice(0, -1);
+  return parts.map((_, i) => parts.slice(0, i + 1).join('/')).find(x => lstatSync(join(at, x), { throwIfNoEntry: false })?.isSymbolicLink()) ?? null;
+}
+// Lays the hidden files over a copy. What stands in their way goes: it is only a copy. Answers with a link that is in the way.
+function layHidden(r: Run, at: string): string {
+  const from = join(runDir(r), 'hidden'), files = allFiles(from);
+  for (const f of files) { const x = linkOn(at, f); if (x) return x; }
+  for (const f of files) {
+    for (let x = posix.dirname(f); x !== '.'; x = posix.dirname(x)) if (lstatSync(join(at, x), { throwIfNoEntry: false })?.isDirectory() === false) rmSync(join(at, x));
+    mkdirSync(dirname(join(at, f)), { recursive: true }); rmSync(join(at, f), { recursive: true, force: true }); cpSync(join(from, f), join(at, f));
+  }
+  return '';
+}
 async function checkCommit(r: Run, who: string, sha: string): Promise<{ results: Result[]; output: Map<string, string> }> {
   const results: Result[] = [], output = new Map<string, string>();
   await freshCopy(r, who, sha);   // the setup comes first, because "up" may need what it installs
-  const hidden = allFiles(join(runDir(r), 'hidden')), dir = treeOf(r, `check-${who}`);
+  const dir = treeOf(r, `check-${who}`), at = homeOf(r, `check-${who}`);
   await withResources(r, who, async l => {
+    let shut = '';
     for (const [i, c] of r.checks.entries()) {
-      if (c.kind === 'hidden' && r.checks[i - 1]?.kind !== 'hidden') for (const f of hidden) { mkdirSync(dirname(join(l.cwd, f)), { recursive: true }); rmSync(join(l.cwd, f), { force: true }); cpSync(join(runDir(r), 'hidden', f), join(l.cwd, f)); }
+      const log = join(runDir(r), 'logs', `${who}-${String(i + 1).padStart(2, '0')}-${c.name.replace(/[^\w.-]+/g, '_')}.log`);
+      if (c.kind === 'hidden' && r.checks[i - 1]?.kind !== 'hidden') shut = layHidden(r, l.cwd);
+      if (c.kind === 'hidden' && shut) {
+        if (who === 'base') throw new Stop(`${shut} is a link, so the hidden files would land outside the copy. Give them a path without links`);
+        put(log, `$ ${c.run}\nnot run: ${shut} is a link in this candidate, and the files of the hidden checks would land behind it\n`);
+        output.set(c.name, ''); results.push({ name: c.name, acs: c.acs, pass: false, code: null, timed_out: false, ms: 0, log: rel(log) });
+        continue;
+      }
       const go = () => shell(c.run, { cwd: l.cwd, env: l.env, timeoutMs: r.settings.check_timeout_s * 1000 });
-      const ran = await go(), today = join(runDir(r), 'compare', `${c.name}.txt`), its = redact(r, ran.stdout);
+      const ran = await go(), its = redact(r, ran.stdout), today = join(runDir(r), 'compare', `${c.name}.txt`);
       let more = '', differs: number | undefined;
       if (c.kind === 'compare' && ran.code === 0) {
-        if (who === 'base') { put(today, its); if (redact(r, (await go()).stdout) !== its) throw new Stop(`Compare ${c.name} prints something else each time it runs on the same code, so a difference would say nothing. Leave out what changes by itself, such as times and random numbers`); } else {
+        if (who === 'base') {
+          if (ran.stdout.length >= KEEP) throw new Stop(`Compare ${c.name} prints ${KEEP / 1e6} million characters or more, and that much is not compared. Let it print less: fewer inputs, or a checksum for each part`);
+          put(today, its);
+          await lower(r, l); await raise(r, l);   // what the first run wrote is not there for the second, as for every candidate
+          if (redact(r, (await go()).stdout) !== its) throw new Stop(`Compare ${c.name} prints something else when it runs again on the same code, so a difference would say nothing. Leave out what changes by itself, such as times and random numbers, and let it start from the same data each time: something may be left from the first run`);
+        } else {
           const mine = join(runDir(r), 'compare', `${c.name}-${who}.txt`);
           put(mine, its);
-          const diff = gitTry(['diff', '--no-index', '--no-color', '--no-ext-diff', '-U0', today, mine]).out.split('\n').slice(4).filter(x => !x.startsWith('@@')).join('\n').trimEnd();
-          differs = Math.max(...['-', '+'].map(k => diff.split('\n').filter(x => x.startsWith(k)).length));
-          more = `\n--- against today's code: ${differs ? `${differs} line(s) differ` : 'the same'}\n${diff}\n`;
+          const same = its === readFileSync(today, 'utf8'), diff = same ? '' : gitTry(['diff', '--no-index', '--text', '--no-color', '--no-ext-diff', '-U0', today, mine]).out;
+          const parts = diff.slice(Math.max(0, diff.indexOf('\n@@') + 1)).split(/^@@.*\n?/m).slice(1).map(x => x.trimEnd().split('\n'));
+          differs = same ? 0 : Math.max(1, parts.map(x => Math.max(...['-', '+'].map(k => x.filter(y => y.startsWith(k)).length))).reduce((x, y) => x + y, 0));
+          more = `\n--- against today's code: ${differs ? `${differs} line(s) differ` : 'the same'}\n${parts.map(x => x.join('\n')).join('\n') || (same ? '' : `git shows no difference. Compare ${rel(today)} and ${rel(mine)}`)}\n`;
         }
       }
-      const log = join(runDir(r), 'logs', `${who}-${String(i + 1).padStart(2, '0')}-${c.name.replace(/[^\w.-]+/g, '_')}.log`);
       const text = redact(r, ran.out);
       put(log, `$ ${c.run}\n${text}\n${ran.timedOut ? `stopped after ${r.settings.check_timeout_s} s` : `exit ${ran.code}`}\n${more}`);
       output.set(c.name, text);
@@ -3356,7 +3386,12 @@ async function checkCommit(r: Run, who: string, sha: string): Promise<{ results:
     }
   });
   // The copy of a candidate that passes stays for the evaluator: as its commit is, without the hidden files.
-  if (r.checks.some(c => c.kind === 'hidden')) { for (const f of hidden) { let x = join(homeOf(r, `check-${who}`), f); rmSync(x, { force: true }); while ((x = dirname(x)).startsWith(dir + sep) && existsSync(x) && !readdirSync(x).length) rmdirSync(x); } gitDo(['reset', '-q', '--hard'], dir); }
+  const hidden = r.checks.some(c => c.kind === 'hidden') ? allFiles(join(runDir(r), 'hidden')) : [];
+  if (hidden.length) {
+    for (const f of hidden) if (!linkOn(at, f)) rmSync(join(at, f), { recursive: true, force: true });
+    gitDo(['reset', '-q', '--hard'], dir);
+    for (const d of new Set(hidden.map(f => posix.dirname(f)))) if (d !== '.' && !linkOn(at, d)) gitTry(['clean', '-fdq', '--', d], at);
+  }
   return { results, output };
 }
 
@@ -3408,6 +3443,11 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   const secret = join(WORK_DIR, t.id, 'hidden'), hides = spec.checks.some(c => c.kind === 'hidden'), laid = hides ? allFiles(secret) : [];
   if (hides && !laid.length) no.push(`the plan has a Hidden line, and ${rel(secret)}/ is empty. Put the files of the hidden checks there, with the paths they have in the project`);
   for (const f of laid) if (has('HEAD', f)) no.push(`the hidden file ${f} is also in the project: give it another name`);
+  // The scripts behind a comparison or a measurement decide, so a candidate must not change them.
+  const files = planOf(t).files, theirs = [...spec.checks.filter(c => c.kind === 'compare').map(c => c.run), spec.metric?.run ?? ''].flatMap(x => x.split(/[\s'"]+/)).filter(x => /^[\w.@][\w./@-]*$/.test(x)).map(tidyPath);
+  for (const f of new Set(theirs)) if (gitTry(['cat-file', '-t', `HEAD:./${f}`]).out.trim() === 'blob' && ![...spec.protect, ...guarded].some(p => under(f, p))) {
+    if (files.some(p => under(f, p))) notes.push(`a Compare or Metric line runs ${f}, and the plan lets the candidates change it. Name it in a Protect line, unless it is what they build`); else spec.protect.push(f);
+  }
   const busy = unfinishedGit();
   if (busy) no.push(`${busy} is not finished in this checkout`);
   const d = dirty();
@@ -3460,7 +3500,8 @@ async function continueStart(t: Task, r: Run): Promise<number> {
     for (const c of r.checks) {
       const got = results.find(x => x.name === c.name)!;
       console.log(`  ${c.name}: ${got.pass ? 'passes' : got.timed_out ? 'runs out of time' : 'fails'} on the baseline (the plan says it ${c.baseline})`);
-      if (c.baseline === 'passes' && !got.pass) wrong.push(`${c.name} should pass on the baseline and ${got.timed_out ? 'runs out of time' : 'fails'}: either the branch is broken, or the plan should say "baseline fails" and why (${got.log})`);
+      if (c.kind === 'compare' && !got.pass) wrong.push(`Compare ${c.name} has to run on today's code, and ${got.timed_out ? 'runs out of time' : 'fails'}: fix the command (${got.log})`);
+      else if (c.baseline === 'passes' && !got.pass) wrong.push(`${c.name} should pass on the baseline and ${got.timed_out ? 'runs out of time' : 'fails'}: either the branch is broken, or the plan should say "baseline fails" and why (${got.log})`);
       if (c.baseline === 'fails' && got.pass) wrong.push(`${c.name} should fail on the baseline and passes: it does not prove what the task adds`);
       if (c.baseline === 'fails' && got.timed_out) wrong.push(`${c.name} ran out of time on the baseline (${r.settings.check_timeout_s} s, config regatta.check_timeout_s), so nobody knows whether it fails for the expected reason (${got.log})`);
       if (c.baseline === 'fails' && !got.pass && !got.timed_out && !output.get(c.name)!.toLowerCase().includes(c.reason.toLowerCase())) wrong.push(`${c.name} fails on the baseline for another reason: "${c.reason}" is not in its output (${got.log})`);
@@ -3520,7 +3561,7 @@ function terms(r: Run, c: Cand): string[] {
   o.push('## Direction', '', c.focus ?? 'None given. Choose the approach you think is best within what is open.', '');
   o.push('## Open: yours to decide', '', ...r.open.map(x => `- ${x}`), '');
   if (r.fixed.length) o.push('## Fixed: not yours to change', '', ...r.fixed.map(x => `- ${x}`), '');
-  o.push('## You are checked by', '', ...r.checks.filter(x => x.kind !== 'hidden').map(x => `- \`${x.run}\`${x.acs.length ? ` (${x.acs.map(n => 'AC' + n).join(', ')})` : ''}${x.kind === 'compare' ? ': its answers are compared with those of today\'s code, and a person looks at every difference' : ''}`), ...(r.checks.some(x => x.kind === 'hidden') ? [`- hidden checks${hiddenAcs(r)}: you do not see them. They use other data than the open ones and other kinds of trouble, so build for the requirement and not for the tests`] : []), ...r.judge.map(j => `- the evaluator: ${j.acs.map(n => 'AC' + n).join(', ')} · ${j.what}`));
+  o.push('## You are checked by', '', ...r.checks.filter(x => x.kind !== 'hidden').map(x => `- \`${x.run}\`${x.acs.length ? ` (${x.acs.map(n => 'AC' + n).join(', ')})` : ''}${x.kind === 'compare' ? ': its answers are compared with those of today\'s code, and a person looks at every difference' : ''}`), ...(r.checks.some(x => x.kind === 'hidden') ? [`- hidden checks${hiddenAcs(r)}: the plan has their line, and you do not get their files. They use other data than the open ones and other kinds of trouble, so build for the requirement and not for the tests`] : []), ...r.judge.map(j => `- the evaluator: ${j.acs.map(n => 'AC' + n).join(', ')} · ${j.what}`));
   if (r.metric) o.push(`- measured: ${r.metric.name} (${r.metric.unit}, ${r.metric.better} is better), \`${r.metric.run}\``);
   o.push('', '## Files you must not change', '', 'Changing one of these ends your candidate, whatever the reason.', '', ...protectedPaths(r).map(x => `- \`${x}\``), `- a test or a test helper that exists already${namedTests(r).length ? `, except ${namedTests(r).map(x => `\`${x}\``).join(', ')}, which the plan names` : ''}. New ones are fine`, '- an existing entry of `scripts` in a `package.json`, or a new one that runs before, after or at install (`pre…`, `post…`, `prepare`), also in a package you add', '');
   return o;
@@ -3692,14 +3733,15 @@ async function regattaSubmit(t: Task, r: Run, c: Cand): Promise<number> {
     if (typeof said !== 'object' || !said || Array.isArray(said)) throw new Stop(`--report ${report}: it must be a JSON object`);
     if (!Array.isArray(said.rulings ?? []) || (said.rulings ?? []).some((x: any) => typeof x?.text !== 'string' || !x.text.trim() || typeof x.architectural !== 'boolean')) throw new Stop(`--report ${report}: each of "rulings" must be { "text": "…", "architectural": true or false }`);
     // An arrow at the end of a ruling means "became this decision". Only a person's decision can say that.
+    if (!Array.isArray(said.concerns ?? []) || (said.concerns ?? []).some((x: any) => typeof x !== 'string')) throw new Stop(`--report ${report}: "concerns" must be a list of texts`);
+    c.concerns = (said.concerns ?? []).map((x: string) => oneLine(redact(r, x))).filter(Boolean);
     c.rulings = (said.rulings ?? []).map((x: any) => ({ text: oneLine(x.text).replace(/→/g, '->'), architectural: x.architectural }));
   }
   if (failed !== undefined || late) {
     c.status = late ? 'timed_out' : 'failed';
     c.reasons.push(late ? `no result within ${r.settings.timeout_s} s` : oneLine(failed || 'no reason given'));
   } else {
-    const sha = shaOf(optVal('--commit') ?? said?.commit ?? '');
-    const tip = shaOf(`refs/heads/${c.branch}`), dir = treeOf(r, c.id), end = +new Date(c.deadline!), over = Date.now() > end;
+    const tip = shaOf(`refs/heads/${c.branch}`), sha = shaOf(optVal('--commit') ?? said?.commit ?? tip ?? ''), dir = treeOf(r, c.id), end = +new Date(c.deadline!), over = Date.now() > end;
     if (!sha) throw new Stop('name the commit: --commit SHA (or --failed "why", or --timed-out)');
     if (sha !== tip && !(over && tip && isAncestor(sha, tip))) throw new Stop(`${short(sha)} is not the tip of ${c.branch} (${short(tip)})`);
     const its = typeof said?.commit === 'string' ? shaOf(said.commit.trim()) : null;
@@ -3762,7 +3804,7 @@ function integrity(r: Run, c: Cand): string[] {
 }
 
 // Not a fault: sometimes the better way lies outside. The person should see it.
-const beyond = (r: Run, c: Cand): string[] => { const f = c.files.filter(x => !r.plan_files.some(p => under(x, p))); return [...(f.length ? [`files the plan does not name: ${f.join(', ')}`] : []), ...(c.beyond ?? [])]; };
+const beyond = (r: Run, c: Cand): string[] => { const f = c.notes.some(x => x.startsWith('files outside the plan')) ? [] : c.files.filter(x => !r.plan_files.some(p => under(x, p))); return [...(f.length ? [`files the plan does not name: ${f.join(', ')}`] : []), ...(c.beyond ?? [])]; };
 async function regattaVerify(t: Task, r: Run): Promise<number> {
   const waiting = r.candidates.filter(c => !settled(c));
   if (r.status !== 'evaluating') throw new Stop(waiting.length && r.status === 'running' ? `${waiting.map(label).join(', ')} not settled yet. The checks run alone, so that nobody shares a machine, a port or a database with them` : `${r.run} is ${r.status}`);
@@ -3794,18 +3836,23 @@ async function regattaVerify(t: Task, r: Run): Promise<number> {
   return 0;
 }
 
+// After three rounds more of them often change nothing: ranges that meet will go on meeting, and a wide gap stays one. Only a
+// narrow gap can be chance, and needs the rest of the rounds.
+function clear(m: RMetric, xs: Stat[]): boolean {
+  return xs.every((a, i) => xs.slice(i + 1).every(b => { const gap = Math.max(b.min - a.max, a.min - b.max); return gap <= 0 || gap > 2 * (a.max - a.min + b.max - b.min); }));
+}
 // The metric, for the baseline and every candidate that passed: one warm-up round that does not count, then rounds in
 // turn, each in another order, so a slow minute of the machine hits all of them.
 async function measure(r: Run) {
   const m = r.metric!;
   const rows = [{ who: 'base', sha: r.baseline, c: null as Cand | null }, ...eligible(r).map(c => ({ who: c.id, sha: c.commit!, c: c as Cand | null }))].map(x => ({ ...x, samples: [] as number[], broken: '' }));
-  console.log(`measuring ${m.name}: ${r.settings.samples} rounds after a warm-up`);
+  console.log(`measuring ${m.name}: at most ${r.settings.samples} rounds after a warm-up`);
   for (const x of rows) {
     const dir = treeOf(r, `check-${x.who}`), mark = markOf(r, `check-${x.who}`);
     const whole = existsSync(mark) && readFileSync(mark, 'utf8') === x.sha && existsSync(dir) && gitTry(['rev-parse', 'HEAD'], dir).out.trim() === x.sha;
     if (whole) gitDo(['reset', '-q', '--hard'], dir); else await freshCopy(r, x.who, x.sha);
   }
-  for (let i = 0; i <= r.settings.samples; i++) for (let k = 0; k < rows.length; k++) {
+  for (let i = 0; i <= r.settings.samples && !(i > 3 && clear(m, rows.filter(x => !x.broken).map(x => stat(x.samples)!))); i++) for (let k = 0; k < rows.length; k++) {
     const x = rows[(i + k) % rows.length];
     if (x.broken) continue;
     await withResources(r, x.who, async l => {
@@ -3822,6 +3869,7 @@ async function measure(r: Run) {
     if (x.broken) { x.c.status = 'failed'; x.c.samples = []; x.c.reasons.push(`${m.name} could not be measured: ${x.broken}`); } else x.c.samples = x.samples;
   }
 }
+const rounds = (r: Run) => Math.max(0, ...[r.baseline_samples, ...r.candidates.map(c => c.samples)].map(x => x?.length ?? 0));
 const measured = (r: Run) => eligible(r).every(c => c.samples);
 interface Stat { median: number; min: number; max: number }
 function stat(xs: number[] | null): Stat | null {
@@ -3829,9 +3877,11 @@ function stat(xs: number[] | null): Stat | null {
   const s = [...xs].sort((a, b) => a - b), h = s.length >> 1;
   return { median: s.length % 2 ? s[h] : s[h - 1] / 2 + s[h] / 2, min: s[0], max: s.at(-1)! };
 }
-// Two results differ only when their ranges do not meet: a gap inside the spread of the runs is not a difference.
-function versus(m: RMetric, a: Stat, b: Stat): 'better' | 'worse' | 'same' | 'small' {
-  if ((a.max < b.min || a.min > b.max) && Math.abs(a.median - b.median) * 100 < (m.matters ?? 0) * Math.max(Math.abs(a.median), Math.abs(b.median))) return 'small';
+// Two results differ only when their ranges do not meet: a gap inside the spread of the runs is not a difference. How much
+// matters is a share of today's value, also between two candidates.
+function versus(m: RMetric, a: Stat, b: Stat, today: Stat | null): 'better' | 'worse' | 'same' | 'small' {
+  const whole = Math.abs(today?.median ?? 0) || Math.min(Math.abs(a.median), Math.abs(b.median));
+  if ((a.max < b.min || a.min > b.max) && Math.abs(a.median - b.median) * 100 < (m.matters ?? 0) * whole) return 'small';
   if (a.max < b.min) return m.better === 'lower' ? 'better' : 'worse';
   if (a.min > b.max) return m.better === 'higher' ? 'better' : 'worse';
   return 'same';
@@ -3842,9 +3892,9 @@ function metricLines(r: Run): string[] {
   const m = r.metric;
   if (!m) return [];
   const base = stat(r.baseline_samples), rows = eligible(r).map(c => ({ c, s: stat(c.samples)! })).filter(x => x.s);
-  const say = { better: 'measurably better', worse: 'measurably worse', same: 'no measurable difference', small: `a difference, but less than the ${m.matters}% that count` };
-  const out = rows.flatMap(x => (base ? [`${label(x.c)} against the baseline: ${say[versus(m, x.s, base)]}`] : []));
-  for (let i = 0; i < rows.length; i++) for (let j = i + 1; j < rows.length; j++) out.push(`${label(rows[i].c)} against ${label(rows[j].c)}: ${say[versus(m, rows[i].s, rows[j].s)]}`);
+  const say = { better: 'measurably better', worse: 'measurably worse', same: 'no measurable difference', small: `a difference, but less than the ${m.matters}% of today's value that count` };
+  const out = rows.flatMap(x => (base ? [`${label(x.c)} against the baseline: ${say[versus(m, x.s, base, base)]}`] : []));
+  for (let i = 0; i < rows.length; i++) for (let j = i + 1; j < rows.length; j++) out.push(`${label(rows[i].c)} against ${label(rows[j].c)}: ${say[versus(m, rows[i].s, rows[j].s, base)]}`);
   return out;
 }
 
@@ -3854,15 +3904,17 @@ function evaluationPack(t: Task, r: Run): string {
   const o = [`# Evaluation pack · ${t.id} · ${t.title} · ${r.run}`, '', `Baseline \`${r.baseline}\`. The candidates below passed every required check, run by the script on the exact commit. Who or what wrote them, and with which direction, is left out on purpose.`, ''];
   o.push(`- Brief: \`${join(runDir(r), 'brief.md')}\``, `- Plan: \`${join(runDir(r), 'plan.md')}\``, `- To try something in a candidate's copy, run it like this, never directly. It gives you an empty database, a port and a temp folder of your own: \`cd ${shq(ROOT)} && node ${shq(SCRIPT)} regatta exec ${t.id} ${ref(r, eligible(r)[0])} -- <command>\``, '');
   o.push('## Acceptance criteria', '', ...r.acs.map(a => `- **AC${a.n}** · ${a.verify.join(', ')} — ${a.text}`), '');
+  const secret = r.checks.filter(c => c.kind === 'hidden').map(c => c.name);
+  if (secret.length) o.push(`Hidden from the candidates: ${secret.join(', ')}. Everyone below passed ${secret.length > 1 ? 'them' : 'it'}. The files are in \`${join(runDir(r), 'hidden')}\`, and were taken out of the copies again on purpose.`, '');
   if (r.judge.length) o.push('## Yours to judge', '', 'No command proves these. Give each candidate a verdict with the reason.', '', ...r.judge.map(j => `- ${j.acs.map(n => 'AC' + n).join(', ')} · ${j.what}`), '');
   if (r.fixed.length) o.push('## Fixed: a candidate that changes one of these has a blocking finding', '', ...r.fixed.map(x => `- ${x}`), '');
   for (const c of eligible(r)) {
     o.push(`## ${label(c)}`, '', `- Commit \`${c.commit}\`, checked out in \`${homeOf(r, `check-${c.id}`)}\``, `- Diff: \`git diff ${r.baseline} ${c.commit}\``, `- Checks: ${c.checks!.map(x => `${x.name} ${x.pass ? 'pass' : 'fail'}`).join(', ')}`);
     if (r.metric) o.push(`- ${r.metric.name}: ${statText(r.metric, stat(c.samples))}`);
-    o.push(...c.rulings.map(x => `- Its own call (${x.architectural ? 'architectural' : 'local'}): ${x.text}`), ...c.notes.map(n => `- Look at: ${n}`), ...beyond(r, c).map(x => `- Beyond the task: ${x}`), '', '```', gitDo(['diff', '--stat', r.baseline, c.commit!]).trimEnd(), '```', '');
+    o.push(...c.rulings.map(x => `- Its own call (${x.architectural ? 'architectural' : 'local'}): ${x.text}`), ...(c.concerns ?? []).map(x => `- Its own doubt: ${x}`), ...c.notes.map(n => `- Look at: ${n}`), ...beyond(r, c).map(x => `- Beyond the task: ${x}`), '', '```', gitDo(['diff', '--stat', r.baseline, c.commit!]).trimEnd(), '```', '');
   }
   const m = metricLines(r);
-  if (m.length) o.push(`## ${r.metric!.name}`, '', `Median (lowest–highest) of ${r.settings.samples} runs, ${r.metric!.better} is better. When the ranges meet, the difference is not measurable, and one below ${r.metric!.matters ?? 0}% does not count: neither may decide.`, '', `- Baseline: ${statText(r.metric!, stat(r.baseline_samples))}`, ...m.map(x => `- ${x}`), '');
+  if (m.length) o.push(`## ${r.metric!.name}`, '', `Median (lowest–highest) of ${rounds(r)} runs, ${r.metric!.better} is better. When the ranges meet, the difference is not measurable${r.metric!.matters ? `, and one below ${r.metric!.matters}% of the baseline does not count: neither may decide` : ' and must not decide'}.`, '', `- Baseline: ${statText(r.metric!, stat(r.baseline_samples))}`, ...m.map(x => `- ${x}`), '');
   o.push('## Your answer', '', 'Each entry of "candidates" names the commit it is about, exactly like this:', '', '```json', '{', '  "candidates": {', eligible(r).map(c => `    "${label(c)}": { "commit": "${c.commit}", "summary": "…", "ac": {}, "findings": [], "beyond": [] }`).join(',\n'), '  }', '}', '```', '');
   o.push(...languageRules());
   return o.join('\n');
@@ -3971,7 +4023,7 @@ function writeReport(t: Task, r: Run) {
     const verdict = c.reasons.length ? c.reasons.join('; ') : [label(c) === r.recommended ? '**Recommended.**' : '', c.summary].filter(Boolean).join(' ');
     o.push(`| ${label(c)} | ${c.status === 'passed' || c.status === 'adopted' ? 'PASS' : c.status === 'failed' ? 'FAIL' : c.status} | ${r.metric ? statText(r.metric, stat(c.samples)) + ' | ' : ''}${esc(size)} | ${esc(verdict || '—')} |`);
   }
-  if (r.metric) o.push('', `Baseline ${r.metric.name}: ${statText(r.metric, stat(r.baseline_samples))}. ${r.settings.samples} runs each, ${r.metric.better} is better.`, '', ...metricLines(r).map(x => `- ${x}`));
+  if (r.metric) o.push('', `Baseline ${r.metric.name}: ${statText(r.metric, stat(r.baseline_samples))}. ${rounds(r)} runs each, ${r.metric.better} is better.`, '', ...metricLines(r).map(x => `- ${x}`));
   // The criteria the run started with. One that came or changed later was not what anybody built or checked.
   const acs = r.acs, now = t.ac.filter(a => !a.struck);
   const later = now.flatMap(a => { const was = acs.find(x => x.n === a.n); return !was ? [`AC${a.n} was added after the run started, so nobody checked it.`] : was.text !== a.text.replace(/\n/g, ' / ') ? [`AC${a.n} was changed after the run started: the results are for its old text.`] : []; });
@@ -3985,7 +4037,7 @@ function writeReport(t: Task, r: Run) {
     if (c.commit) o.push(`- Commit \`${c.commit}\`, diff: \`git diff ${r.baseline} ${c.commit}\``);
     o.push(`- Direction: ${c.focus ?? 'none given'}`, `- Model: ${c.model ?? 'not recorded'}. Time: ${c.started_at && c.settled_at ? `${Math.round((+new Date(c.settled_at) - +new Date(c.started_at)) / 1000)} s` : '—'}. Use: ${c.usage ?? 'not reported'}`);
     if (c.trouble) o.push(`- Its agent ended with an error: ${c.trouble}`);
-    o.push(...c.reasons.map(x => `- Out: ${x}`), ...c.notes.map(x => `- Note: ${x}`), ...c.findings.map(f => `- [${f.severity}] ${f.where}: ${f.what}`), ...Object.entries(c.judged).map(([ac, x]) => `- ${ac} ${x.pass ? 'pass' : 'fail'}: ${x.why}`), '');
+    o.push(...c.reasons.map(x => `- Out: ${x}`), ...c.notes.map(x => `- Note: ${x}`), ...(c.concerns ?? []).map(x => `- Its own doubt: ${x}`), ...c.findings.map(f => `- [${f.severity}] ${f.where}: ${f.what}`), ...Object.entries(c.judged).map(([ac, x]) => `- ${ac} ${x.pass ? 'pass' : 'fail'}: ${x.why}`), '');
   }
   const more = r.candidates.filter(c => c.commit).flatMap(c => beyond(r, c).map(x => `- ${label(c)}: ${x}`));
   if (more.length) o.push('## Done beyond the task', '', ...more, '');
@@ -4175,10 +4227,21 @@ function buildResult(t: Task, r: Run, a: Adoption): string {
   return result;
 }
 
-// By its number, or by the name of its agent when only one candidate has it.
+// Words choose a candidate when they name this one and no other: by its number, or by the name of its agent when nobody
+// else has it. With a "not" in them it is anybody's guess which one is meant, so the person is asked again.
+const SPOKEN: Record<string, string> = { claude: 'клод', opus: 'опус', sonnet: 'сон+ет', haiku: 'хайку', codex: 'кодекс' };
+const ORDER = ['first|1st|перв', 'second|2nd|втор', 'third|3rd|трет', 'fourth|4th|четв[её]рт', 'fifth|5th|пят'];
 function namedBy(r: Run, c: Cand, words: string): boolean {
-  const names = (x: Cand) => (x.agent ?? '').toLowerCase().split(/[^a-z]+/).filter(y => y.length > 2), text = words.toLowerCase();
-  return new RegExp(`(?<![0-9])0*${Number(c.id.slice(1))}(?![0-9])`).test(text) || names(c).some(n => text.includes(n) && r.candidates.every(x => x === c || !names(x).includes(n)));
+  const text = words.toLowerCase().replace(/(?<![\p{L}\p{N}])[сc](?=\d)/gu, 'c').replace(/(?<![\p{L}\p{N}])r\d+\s*\/\s*(?=c?\d)/gu, '');
+  const word = (x: string) => new RegExp(`(?<![\\p{L}\\p{N}])(?:${x})(?![\\p{L}\\p{N}])`, 'u');
+  if (word("not|no|none|neither|nor|never|except|don't|doesn't|isn't|(?:any|every|all)\\p{L}* but|не|ни|нет|никого|никакой|кроме").test(text)) return false;
+  const nums = [...text.matchAll(/(?<![\p{L}\p{N}])(?:c|(?:№|#|candidate|option|number|variant|кандидат\p{L}*|вариант\p{L}*|номер\p{L}*)\s*[№#]?)0*(\d+)(?![\p{L}\p{N}])/gu)].map(x => Number(x[1]));
+  // "2", "take 2", "беру второй": a bare number counts only when it is all that is said.
+  const only = text.match(/^[^\p{L}\p{N}]*(?:(?:i|we|will|ok|yes|yeah|take|pick|choose|adopt|go|with|the|да|ок|давай|беру|берём|берем|бери|возьми|возьмём|возьмем|выбираю|пусть|будет|хочу)[^\p{L}\p{N}]+)*([\p{L}\p{N}]+)(?:-?[йя])?(?:\s+(?:one|candidate|option|variant|вариант\p{L}*|кандидат\p{L}*))?[^\p{L}\p{N}]*$/u)?.[1] ?? '';
+  if (/^\d+$/.test(only)) nums.push(Number(only)); else { const i = ORDER.findIndex(x => new RegExp(`^(?:${x})\\p{L}{0,3}$`, 'u').test(only)); if (i >= 0) nums.push(i + 1); }
+  const names = (x: Cand) => (x.agent ?? '').toLowerCase().split(/[^\p{L}]+/u).filter(y => y.length > 2 && !['agent', 'pro', 'max', 'mini', 'min', 'fast', 'high', 'low', 'latest', 'preview', 'code', 'coder', 'large', 'small', 'model', 'deep', 'best'].includes(y));
+  const meant = r.candidates.filter(x => nums.includes(Number(x.id.slice(1))) || names(x).some(n => r.candidates.every(y => y === x || !names(y).includes(n)) && word(SPOKEN[n] ? `${n}|${SPOKEN[n]}\\p{L}{0,3}` : n).test(text)));
+  return meant.length === 1 && meant[0] === c && nums.every(n => r.candidates.some(x => Number(x.id.slice(1)) === n));
 }
 async function regattaAdopt(ctx: Ctx, t: Task, r: Run, c: Cand): Promise<number> {
   const by = optVal('--by'), words = optVal('--words');
@@ -4197,7 +4260,7 @@ async function regattaAdopt(ctx: Ctx, t: Task, r: Run, c: Cand): Promise<number>
     if (r.status !== 'passed') throw new Stop(`${r.run} is ${r.status}${r.status === 'evaluating' ? ': the evaluation comes first' : ''}`);
     if (c.status !== 'passed') throw new Stop(`${label(c)} ${c.status === 'failed' ? `failed (${c.reasons.join('; ')})` : `is ${c.status}`}, so it cannot be adopted`);
     if (!by?.trim() || !words?.trim()) throw new Stop(`choosing is up to the person: adopt ${t.id} ${ref(r, c)} --by "<who chose>" --words "<what they said>"`);
-    if (!namedBy(r, c, words)) throw new Stop(`"${oneLine(words)}" does not say which candidate: a yes to a comparison is not a choice. Ask "Which one do you take: ${eligible(r).map(label).join(', ')} or none?", and record the answer that names ${label(c)}`);
+    if (!namedBy(r, c, words)) throw new Stop(`"${oneLine(words)}" does not say which one candidate it is: a yes to a comparison is no choice, and "not this one" leaves room for a mistake. Ask "Which one do you take: ${eligible(r).map(label).join(', ')} or none?", and record the answer that names ${label(c)}`);
     if (!shaOf(c.commit!)) throw new Stop(`the commit ${short(c.commit)} of ${label(c)} is gone from this repository`);
     // Somebody may have picked the commits by hand.
     const marks = gitDo(['cherry', headOf(), c.commit!, r.baseline]).split('\n').filter(Boolean);
@@ -4486,8 +4549,8 @@ function ideaOrder(t: Task, r: Run, c: Cand, problem: string): string {
   o.push('## What to do', '');
   o.push('1. Find out what really causes the problem, with numbers or a failing case, not from the names of functions.');
   o.push('2. Think of at least three ways that differ in how they work, not in details. One of them should make the problem go away instead of making it smaller. Choose one.');
-  o.push('3. Try the part of it that is most likely to fail, in a small experiment here. Compare its answers with those of today\'s code on inputs that differ in kind: empty, broken, very large, changed while it is read. If it is slow or wrong, look for the reason before you drop the idea: it is often one line and not the way.');
-  o.push(`4. Write \`${REPORT}\` at the top of your folder. Plain words, for a person who knows the project and not your experiment:`, '');
+  o.push('3. Try the part of it that is most likely to fail, in a small experiment here. Compare its answers with those of today\'s code on inputs that differ in kind: empty, broken, very large, changed while it is read. If it is slow or wrong, look for the reason before you drop the idea: it is often one line and not the way. Keep the experiment in the folder `experiment/` here, with a line on how to run it: a person may want to see it for themselves.');
+  o.push(`4. Write \`${REPORT}\` at the top of your folder. Plain words and short sentences, for a person who knows the project and not your experiment. At most five entries in each list, the most important first:`, '');
   o.push('```json', '{', '  "title": "<the idea in at most ten words>",', '  "cause": "<what causes the problem, and how you know>",', '  "how": "<how it works, in at most six sentences>",', '  "tried": ["<what you tried → what came out, with numbers>"],', '  "costs": ["<what gets harder, slower or bigger: code, memory, writes, upkeep>"],', '  "risks": ["<what could still go wrong, and what you did not check>"],', '  "dropped": ["<another way → why not>"],', '  "checks": ["<a test that a real implementation has to pass, also one that would catch it when it is wrong>"]', '}', '```', '');
   o.push('---', '', '# The problem', '', ...(problem ? [problem.trim(), '', '---', ''] : []), readFileSync(join(runDir(r), 'brief.md'), 'utf8').trim(), '');
   return o.join('\n');

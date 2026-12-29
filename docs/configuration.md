@@ -42,7 +42,7 @@
 | `regatta.setup` | empty | Run in every new worktree, for example `npm ci`. Without it, Node finds the packages of the checkout around the worktree. |
 | `regatta.checks`, `regatta.check_timeout_s` | `{}`, `600` | Checks every candidate has to pass, name → command (`"lint": "npm run lint"`), and the limit for one command. A plan can add checks and cannot replace one of these. |
 | `regatta.protected` | `[]` | More files a candidate must not change: lint, type and test settings, benchmark data. Exact files or folders that are in git; patterns do not work, and the start refuses a path that would protect nothing. Always protected: the plan, the tasks, the decisions, the shared tests, `.botsman/`, the skill, the workflows, tests and test helpers that exist already (unless the plan names the file in `files`), and in a `package.json` the existing `scripts` and new ones npm runs by itself (`pre…`, `post…`, `prepare`), also in a package the candidate adds. |
-| `regatta.samples` | `3` | Runs of the metric per candidate, after one that does not count |
+| `regatta.samples` | `5` | The most runs of the metric per candidate, after one that does not count. It stops after three when more would change nothing. |
 | `regatta.env`, `regatta.pass_env` | `{}`, `[]` | Fixed variables for the checks, and names of variables they may read from your shell |
 | `regatta.port_base` | `41000` | Where the ports of `{port}` begin. Each open run on a machine takes the next block of 100 that no other open run has, whatever their `port_base`. |
 | `github.issues`, `github.label`, `github.epic_prefix`, `github.state_prefix` | `false`, `botsman`, `epic:`, `state:` | The GitHub Issues mirror |

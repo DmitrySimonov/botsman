@@ -13,7 +13,7 @@ Versions follow semantic versioning. The format of the project files and of the 
   - The script can start the agents itself, and mix them: `botsman agents` finds the coding agents on your computer (Claude Code and Codex, and others with a record in config `regatta.programs`), checks in an empty folder that they stay inside, and proposes a line-up. `regatta <TASK> --with claude:opus,codex` and `regatta run` do the rest. Only agents on the project's list get its code.
   - `regatta ideas`: before there is a plan, several agents look for a way to solve the task and try it out.
   - Hidden checks, a comparison of old and new answers (`Compare`), a metric that says from which difference it matters, and promises (`Fixed`) that name what holds them.
-  - A choice counts only when its words name the candidate.
+  - A choice counts only when its words name one candidate.
   - Two agent roles, `botsman-candidate` and `botsman-evaluator`, and the config section `regatta`.
 - **`approve`**: records a person's yes to one version of a plan, in the ledger. `gate plan` names it, and warns when the plan or the task text changed since. A plan without a recorded yes passes the gate as before.
 

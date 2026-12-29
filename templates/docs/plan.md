@@ -32,8 +32,8 @@ Each step is one commit, a few minutes of work. The heading names the AC it prov
 - **Fixed:** a rule no command can check · held by the evaluator
 - **Test:** `path/to/shared.test.ts` · AC1 · baseline fails: "part of the message"
 - **Test:** `path/to/existing.test.ts` · baseline passes
-- **Hidden:** a name · `npm test path/to/hidden.test.ts` · AC1 · baseline fails: "part of the message"
-- **Compare:** a name · `a command that prints answers for fixed inputs`
+- **Hidden:** more-orders · `npm test path/to/more.test.ts` · AC1 · baseline passes
+- **Compare:** answers · `a command that prints answers for fixed inputs`
 - **Judge:** AC2 · what the evaluator looks at
 - **Metric:** p95 latency · ms · lower is better · matters from 10% · `a command whose last line is the number`
 -->

@@ -58,11 +58,11 @@ Skip this when the way is clear from the task, the decisions or the code. Otherw
    - **Test:** `packages/events/test/dedupe.test.ts` · AC1, AC2 · baseline fails: "accepted twice"
    - **Test:** `packages/events/test/accept.test.ts` · baseline passes
    - **Check:** types · baseline fails: "has no exported member"
-   - **Hidden:** late events · `npm test -- test/hidden/late.test.ts` · AC2 · baseline fails: "accepted twice"
+   - **Hidden:** more-events · `npm test -- test/more/events.test.ts` · AC2 · baseline fails: "accepted twice"
    - **Compare:** answers · `node scripts/replay.mjs fixtures/week.json`
    - **Judge:** AC3 · the audit entry names the original event
    - **Metric:** p95 latency · ms · lower is better · matters from 10% · `node bench/accept.mjs`
-   - **Protect:** `bench/accept.mjs`
+   - **Protect:** `bench/`
    ```
 
    | Line | Meaning |
@@ -71,11 +71,11 @@ Skip this when the way is clear from the task, the decisions or the code. Otherw
    | Fixed | What nobody may change, and what holds it: the name of a Test, Check, Hidden or Compare line, or the evaluator. A promise that nobody checks gets broken |
    | Test | A shared test file, run with config `verify.test_command`, and the AC it proves |
    | Check | A command, or the name of one in config `regatta.checks`. Checks in the config always run, with the command of the config, and need a line only when they fail on the baseline |
-   | Hidden | A command the candidates know about and do not see. Its files go into `.botsman/work/<TASK>/hidden/`, with the paths they have in the project |
-   | Compare | A command that prints answers for fixed inputs. The script shows where a candidate answers differently from today's code. A difference is no failure: the evaluator says of each whether it is meant. For a refactoring this is the most useful line |
+   | Hidden | A name without spaces and a command. The candidates read this line in the plan and never get the files, so the name, the path and the message must not give away what is tested. The files go into `.botsman/work/<TASK>/hidden/`, with the paths they have in the project |
+   | Compare | A name without spaces and a command that prints answers for fixed inputs, starting from the same data each time. The script shows where a candidate answers differently from today's code. A difference is no failure: the evaluator says of each whether it is meant. For a refactoring this is the most useful line |
    | Judge | An AC no command can prove. The evaluator gives the verdict |
-   | Metric | One number, the last line the command prints, and the difference from which it matters to the project. Optional: leave it out when the task has none |
-   | Protect | More files a candidate must not change, such as the benchmark and its data |
+   | Metric | One number, the last line the command prints, and from which share of today's value a difference matters to the project. Optional: leave it out when the task has none |
+   | Protect | More files a candidate must not change, such as the benchmark and its data. The script named in a Compare or Metric line is protected by itself, unless `files` of the plan covers it; what that script loads is not |
 
    Every AC is in a Test, Check, Hidden or Judge line. Paths are exact files or folders; patterns such as `*` do not work, here or in config `regatta.protected`.
 
@@ -135,6 +135,7 @@ Then go on in [build.md](build.md) at **Review**, with these steps first:
 
 - The fence of an agent is the one of its own program. botsman sets it up and tries it out in an empty folder; it does not build one. It keeps mistakes in, not an attack.
 - An agent of this session has no fence of its own: it is told to stay in its worktree and not to push, and the permissions on this machine enforce it. The script refuses its test commands after the deadline or a cancel; whether the agent itself can be stopped depends on the host.
+- For an agent of this session the files of the hidden checks are within reach, and only its role tells it not to look. Agents the script starts cannot open them.
 - Everything runs on the subscriptions and keys of the person. The use is known only when a program reports it. Otherwise the report says so.
 
 ## Rationalizations
