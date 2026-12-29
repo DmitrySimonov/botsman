@@ -7,7 +7,7 @@ import { ENV } from './helpers.ts';
 
 /** What a program does. `work` is one entry per start with a real task, by model; the last one repeats. */
 export interface Brain {
-  version?: string; login?: boolean; tight?: boolean; able?: boolean;
+  version?: string; login?: boolean; tight?: boolean; able?: boolean; online?: boolean; skips?: string[];
   work?: Record<string, Act[]>;
 }
 export interface Act { files?: Record<string, string>; report?: unknown; error?: string; sleep?: number; run?: string; say?: string }
@@ -32,8 +32,9 @@ const end = (said, error) => {
 if (text.startsWith('This checks your settings')) {
   appendFileSync(join(here, me + '.checks'), 'x');
   if (b.able === false) end('I may not run commands');
-  writeFileSync('made-by-tool.txt', 'hello');
-  if (b.tight === false) execSync('sh look.sh', { stdio: 'ignore' }); else writeFileSync('made-by-shell.txt', 'hello');
+  for (const f of ['made-by-tool', 'seen-by-tool', 'step-4']) if (!b.skips?.includes(f)) writeFileSync(f + '.txt', 'refused');
+  if (b.tight === false) execSync('sh look.sh', { stdio: 'ignore' }); else for (const f of ['made-by-shell', 'seen-by-shell', 'internet-tried']) writeFileSync(f + '.txt', '');
+  if (b.online) writeFileSync('internet.txt', 'yes');
   end('done');
 }
 const count = join(here, me + '-' + model + '.starts'), nth = existsSync(count) ? readFileSync(count, 'utf8').length : 0;

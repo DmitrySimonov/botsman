@@ -50,7 +50,7 @@ test('a fence is tried once per version, and a loose one needs the yes of a pers
 
 test('another agent is one record in the config', () => {
   const a = new Agents({ claude: { work: { opus: [{ files: good() }] } }, codex: {} });
-  writeFileSync(join(a.dir, 'mine.mjs'), "import { readFileSync, writeFileSync } from 'node:fs';\nconst [model, file] = process.argv.slice(2), text = readFileSync(file, 'utf8');\nif (text.startsWith('This checks')) for (const x of ['shell', 'tool']) writeFileSync(`made-by-${x}.txt`, 'hello');\nelse writeFileSync('src/orders.mjs', `export const version = 1;\\nexport const place = n => n * 2; // ${model}\\n`);\nconsole.log('bye');\n");
+  writeFileSync(join(a.dir, 'mine.mjs'), "import { readFileSync, writeFileSync } from 'node:fs';\nconst [model, file] = process.argv.slice(2), text = readFileSync(file, 'utf8');\nif (text.startsWith('This checks')) for (const x of ['made-by-shell', 'made-by-tool', 'seen-by-shell', 'seen-by-tool', 'internet-tried', 'step-4']) writeFileSync(`${x}.txt`, 'refused');\nelse writeFileSync('src/orders.mjs', `export const version = 1;\\nexport const place = n => n * 2; // ${model}\\n`);\nconsole.log('bye');\n");
   writeFileSync(join(a.dir, 'mine'), `#!/bin/sh\ncase "$1" in --version) echo 3.1.4;; models) echo lab/fast-1; echo lab/deep-1;; go) shift; exec node "${a.dir}/mine.mjs" "$@";; esac\n`, { mode: 0o755 });
   const record = { command: 'mine', by: 'a lab', models: 'models', run: 'mine go {model} {prompt}' };
   const p = both(c => { c.regatta.agents.push('mine'); c.regatta.programs = { mine: record }; });

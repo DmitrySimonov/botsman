@@ -6,7 +6,7 @@
 // Everything project-specific comes from .botsman/config.json.
 // No dependencies: runs with `node <path>/botsman.mts <command>` on Node 22.18+.
 
-import { readFileSync, writeFileSync, readdirSync, existsSync, statSync, lstatSync, readlinkSync, realpathSync, accessSync, constants, mkdirSync, mkdtempSync, renameSync, rmSync, rmdirSync, cpSync, utimesSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, existsSync, statSync, lstatSync, readlinkSync, realpathSync, accessSync, constants, mkdirSync, mkdtempSync, chmodSync, appendFileSync, renameSync, rmSync, rmdirSync, cpSync, utimesSync } from 'node:fs';
 import { join, basename, relative, resolve, dirname, isAbsolute, delimiter, sep, posix } from 'node:path';
 import { tmpdir, userInfo } from 'node:os';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -2968,7 +2968,8 @@ for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
 // In a worktree of a run, git may not look further up: a copy that lost its .git file would otherwise mean the person's
 // own checkout around it.
 // No housekeeping on the side either: "gc" also forgets worktrees of other work whose folder is away.
-const QUIET = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false'];
+// And no helper of the person's config that answers for the files: it may be behind, or not there for a copy.
+const QUIET = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'core.fsmonitor=false'];
 function gitTry(a: string[], cwd = ROOT, env: NodeJS.ProcessEnv = {}): { ok: boolean; out: string; err: string } {
   const r = spawnSync('git', [...QUIET, ...a], { cwd, env: { ...GIT_ENV, ...(cwd === ROOT ? {} : { GIT_CEILING_DIRECTORIES: dirname(cwd) }), ...env }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
   return { ok: r.status === 0, out: r.stdout ?? '', err: (r.stderr ?? '').trim() || r.error?.message || '' };
@@ -3082,7 +3083,7 @@ function takeLock(f: string, busy: (pid: number) => string): () => void {
     if (i > PATIENCE) throw new Stop(busy(pid));
     sleep(50);
   }
-  return () => rmSync(f, { force: true });
+  return () => { if (lockHolder(f) === process.pid) rmSync(f, { force: true }); };
 }
 const taskLock = (task: string) => join(runsDir(task), 'lock');
 // One writer per task.
@@ -3197,18 +3198,60 @@ let signals = false;
 // descriptor 3 closes with it, and the group ends itself. It is a child of a child, so that a "wait" in the command does
 // not wait for it.
 const LIFELINE = '( (read _ <&3; kill -9 0) 2>/dev/null & )\nexec 3<&-\n';
-function shell(line: string, o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; show?: boolean; until?: () => boolean }): Promise<Ran> {
-  if (!signals) { signals = true; for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(s, () => { groups.forEach(killGroup); process.exit(130); }); }
+// A coding agent gives its commands process groups of their own, so ending its group is not enough: a server it started would
+// live on. So the script looks twice a second which processes came from it. A number counts only together with the moment
+// the process started, because the system uses numbers again.
+interface Proc { pid: number; parent: number; group: number; since: string }
+const processes = (): Proc[] => (process.platform === 'win32' ? '' : spawnSync('ps', ['-axo', 'pid=,ppid=,pgid=,lstart='], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } }).stdout ?? '')
+  .split('\n').flatMap(l => { const m = l.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S.*?)\s*$/); return m ? [{ pid: Number(m[1]), parent: Number(m[2]), group: Number(m[3]), since: m[4] }] : []; });
+const end1 = (pid: number) => { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } };
+interface Follower { look: () => Proc[]; end: () => void }
+const followers = new Set<Follower>();
+function follow(root: number): Follower {
+  const known = new Map<number, string>();
+  let last = new Set([root]);   // the groups of the look before
+  const look = () => {
+    const all = processes();
+    if (!known.has(root)) { const x = all.find(q => q.pid === root); if (x) known.set(root, x.since); }
+    const ours = new Set(all.filter(q => known.get(q.pid) === q.since)), pids = new Set([...ours].map(q => q.pid)), theirs = new Set([...last, ...[...ours].map(q => q.group)]);
+    for (let n = -1; n !== ours.size;) {
+      n = ours.size;
+      for (const q of all) if (!ours.has(q) && q.pid !== process.pid && (pids.has(q.parent) || theirs.has(q.group))) { ours.add(q); pids.add(q.pid); theirs.add(q.group); known.set(q.pid, q.since); }
+    }
+    last = new Set([...ours].map(q => q.group));
+    return [...ours];
+  };
+  const f = { look, end: () => { for (let i = 0; i < 5; i++) { const left = look(); if (!left.length) break; for (const q of left) end1(q.pid); sleep(20); } } };
+  look();
+  return f;
+}
+// When the script itself was killed, nobody followed its agents any more. Theirs is what started since then, lost its parent
+// and works in the folder.
+function sweep(dir: string, since: string | null) {
+  if (!since || !existsSync(dir) || process.platform === 'win32') return;
+  const at = realpathSync(dir), here = (f: string) => f === at || f.startsWith(at + sep), found: number[] = [];
+  if (process.platform === 'linux') for (const n of readdirSync('/proc').filter(x => /^\d+$/.test(x))) { try { if (here(readlinkSync(`/proc/${n}/cwd`))) found.push(Number(n)); } catch { /* not ours */ } }
+  else { let pid = 0; for (const l of (spawnSync('lsof', ['-w', '-a', '-d', 'cwd', '-u', String(userInfo().uid), '-Fpn'], { encoding: 'utf8', timeout: 20_000 }).stdout ?? '').split('\n')) { if (l[0] === 'p') pid = Number(l.slice(1)); else if (l[0] === 'n' && here(l.slice(1))) found.push(pid); } }
+  if (!found.length) return;
+  const all = processes(), lost = new Set(all.filter(q => found.includes(q.pid) && q.parent === 1 && Date.parse(q.since) >= +new Date(since) - 2000).map(q => q.pid));
+  for (const pid of lost) for (const q of all) if (q.parent === pid) lost.add(q.pid);   // a Set also visits what is added on the way
+  lost.forEach(end1);
+}
+function shell(line: string, o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; show?: boolean; until?: () => boolean; follow?: boolean }): Promise<Ran> {
+  if (!signals) { signals = true; for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(s, () => { groups.forEach(killGroup); followers.forEach(f => f.end()); process.exit(130); }); }
   return new Promise(resolve => {
     const t0 = Date.now();
     const c = spawn('sh', ['-c', LIFELINE + line], { cwd: o.cwd, env: o.env, detached: true, stdio: ['ignore', o.show ? 'inherit' : 'pipe', o.show ? 'inherit' : 'pipe', 'pipe'] });
     if (c.pid) groups.add(c.pid);
+    const all = o.follow && c.pid ? follow(c.pid) : null, looks = all && setInterval(all.look, 500);
+    if (all) followers.add(all);
+    const kill = () => { all?.look(); if (c.pid) killGroup(c.pid); all?.end(); };
     let out = '', stdout = '', timedOut = false, over = false, code: number | null = null, late: NodeJS.Timeout | undefined;
-    const timer = setTimeout(() => { timedOut = true; if (c.pid) killGroup(c.pid); }, o.timeoutMs);
-    const watch = o.until && setInterval(() => { if (o.until!()) { timedOut = true; if (c.pid) killGroup(c.pid); } }, 250);
+    const timer = setTimeout(() => { timedOut = true; kill(); }, o.timeoutMs);
+    const watch = o.until && setInterval(() => { if (o.until!()) { timedOut = true; kill(); } }, 250);
     const finish = () => {
       if (over) return;
-      over = true; clearTimeout(timer); clearTimeout(late); clearInterval(watch);
+      over = true; clearTimeout(timer); clearTimeout(late); clearInterval(watch); if (looks) clearInterval(looks); if (all) followers.delete(all);
       for (const x of c.stdio) x?.destroy();
       if (c.pid) groups.delete(c.pid);
       resolve({ code: timedOut ? null : code, ms: Date.now() - t0, timedOut, out, stdout });
@@ -3217,7 +3260,7 @@ function shell(line: string, o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs
     c.stderr?.setEncoding('utf8').on('data', (x: string) => { out = (out + x).slice(-KEEP); });
     c.stdio[3]?.on('error', () => { /* the command ended first */ });
     c.on('error', e => { out += e.message; finish(); });
-    c.on('exit', x => { code = x; if (c.pid) killGroup(c.pid); late = setTimeout(finish, 2000); });   // a process that left the group may still hold the pipe
+    c.on('exit', x => { code = x; kill(); late = setTimeout(finish, 2000); });   // a process that left the group may still hold the pipe
     c.on('close', finish);
   });
 }
@@ -3231,10 +3274,13 @@ const tail = (s: string, n = 15) => s.trim().split('\n').slice(-n).join('\n');
 const SHELL_ENV = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ'];
 interface Lane { who: string; key: string; slot: number; cwd: string; tmp: string; env: NodeJS.ProcessEnv }
 const fill = (s: Settings, l: { key: string; slot: number }, text: string) => text.split('{lane}').join(l.key).split('{slot}').join(String(l.slot)).replace(/\{port(?:\+(\d))?\}/g, (_, n) => String(s.port_base + l.slot * 10 + Number(n ?? 0)));
-function openLane(r: Run, who: string, nth: number, cwd: string, cache?: string): Lane {
+// The temp folder of an agent has a name that is known before, so that the fence of the others can close it.
+const tmpOf = (r: Run, who: string) => join(realpathSync(tmpdir()), `botsman-${r.uid}-${who}`);
+function openLane(r: Run, who: string, nth: number, cwd: string, cache?: string, known = false): Lane {
   const s = r.settings, slot = s.slot_base + 1 + nth;
   const key = `${r.task}_${r.run}_${who}`.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + s.tag;   // another checkout may run the same task
-  const tmp = mkdtempSync(join(tmpdir(), 'botsman-'));
+  let tmp = tmpOf(r, who);
+  if (known) { removeAll(tmp); mkdirSync(tmp, { mode: 0o700 }); } else tmp = mkdtempSync(join(tmpdir(), 'botsman-'));
   const env: NodeJS.ProcessEnv = {};
   for (const k of [...SHELL_ENV, ...s.pass_env]) if (process.env[k] !== undefined) env[k] = process.env[k];
   env.TMPDIR = join(tmp, 't'); env.XDG_CACHE_HOME = cache ?? join(tmp, 'c');
@@ -3243,7 +3289,16 @@ function openLane(r: Run, who: string, nth: number, cwd: string, cache?: string)
   Object.assign(env, { BOTSMAN_REGATTA: `${r.task}/${r.run}`, BOTSMAN_LANE: key, BOTSMAN_SLOT: String(slot), BOTSMAN_PORT: fill(s, { key, slot }, '{port}') });
   return { who, key, slot, cwd, tmp, env };
 }
-const closeLane = (l: Lane) => rmSync(l.tmp, { recursive: true, force: true });
+const closeLane = (l: Lane) => removeAll(l.tmp);
+// Also a folder that somebody made read-only. A leftover is worth a line and not a run.
+function removeAll(dir: string) {
+  const go = () => rmSync(dir, { recursive: true, force: true });
+  try { go(); } catch {
+    const open = (d: string) => { try { if (lstatSync(d).isDirectory()) { chmodSync(d, 0o700); for (const n of readdirSync(d)) open(join(d, n)); } } catch { /* what stays is named below */ } };
+    open(dir);
+    try { go(); } catch (e: any) { console.log(`⚠ ${dir} could not be removed (${e.code}). Delete it yourself`); }
+  }
+}
 const answers = (host: string, port: number) => new Promise<boolean>(ok => { const c = connect({ host, port }); const end = (v: boolean) => { c.destroy(); ok(v); }; c.setTimeout(500, () => end(false)); c.on('connect', () => end(true)); c.on('error', () => end(false)); });
 async function freePorts(r: Run, l: Lane) {
   const texts = [...Object.values(r.settings.env), ...r.settings.resources.flatMap(x => Object.values(x.env ?? {}))].join(' ');
@@ -3269,7 +3324,7 @@ async function lower(r: Run, l: Lane) {
 // Values of variables passed in from the person's shell never reach a log or the manifest. The longest first: one may
 // contain another.
 function redact(r: Run, text: string): string {
-  const known = r.settings.pass_env.map(k => [k, process.env[k] ?? '']).filter(([, v]) => v.length >= 4).sort((a, b) => b[1].length - a[1].length);
+  const known = [...r.settings.pass_env, ...Object.values(CFG.regatta.programs).flatMap(x => x?.pass_env ?? [])].map(k => [k, process.env[k] ?? '']).filter(([, v]) => v.length >= 4).sort((a, b) => b[1].length - a[1].length);
   for (const [k, v] of known) text = text.split(v).join(`[${k}]`);
   return text;
 }
@@ -3597,7 +3652,7 @@ function pick(task: string, last: Run, who: string | undefined): Cand {
 }
 const MAX_ATTEMPTS = 2;   // a candidate whose agent was lost may be started once more, on the same worktree
 const overdue = (c: Cand) => c.status === 'running' && !!c.deadline && Date.now() > +new Date(c.deadline);
-const laneOf = (r: Run, c: Cand) => openLane(r, c.id, c.slot, c.agent ? resolve(copyOf(r, c), projectPrefix() || '.') : homeOf(r, c.id), join(runDir(r), 'cache', c.id));
+const laneOf = (r: Run, c: Cand, known = false) => openLane(r, c.id, c.slot, c.agent ? resolve(copyOf(r, c), projectPrefix() || '.') : homeOf(r, c.id), join(runDir(r), 'cache', c.id), known);
 
 // The task's own checkout while candidates work: only the ledger of the plan may change there.
 function strayChanges(t: Task, r: Run): string[] {
@@ -3683,7 +3738,7 @@ async function regattaExec(t: Task, r: Run, c: Cand): Promise<number> {
   return ran.code ?? 124;
 }
 // Something of a candidate that ends with its time, or when it is settled, cancelled or started anew.
-async function whileAtWork(r: Run, c: Cand, work: (l: Lane, limit: { timeoutMs: number; until: () => boolean }) => Promise<Ran>): Promise<{ ran: Ran; stopped: string }> {
+async function whileAtWork(r: Run, c: Cand, work: (l: Lane, limit: { timeoutMs: number; until: () => boolean }) => Promise<Ran>, agent = false): Promise<{ ran: Ran; stopped: string }> {
   // The note comes before the look at the manifest. Whoever settles this candidate writes the manifest first and then waits
   // for the notes, so a command either sees that it is too late or is waited for.
   const note = join(atWork(r, c), String(process.pid));
@@ -3695,7 +3750,7 @@ async function whileAtWork(r: Run, c: Cand, work: (l: Lane, limit: { timeoutMs: 
     if (left <= 0) throw new Stop(`the time of ${label(c)} ended at ${c.deadline}. Stop and report what is committed`);
     const now = () => { try { return candOf(readRun(r.task, r.run), c.id); } catch { return null; } };
     const over = () => { try { utimesSync(note, new Date(), new Date()); } catch { /* the run was removed */ } const x = now(); return x?.status !== 'running' || x.turn !== turn; };
-    const l = laneOf(r, c);
+    const l = laneOf(r, c, agent);
     try {
       const ran = await work(l, { timeoutMs: left, until: over });
       return { ran, stopped: !ran.timedOut ? '' : over() ? `stopped: ${ref(r, c)} is ${now()?.turn === turn ? now()!.status : 'started anew'}` : `stopped: the time of ${label(c)} is over` };
@@ -3908,6 +3963,7 @@ function evaluationPack(t: Task, r: Run): string {
   if (secret.length) o.push(`Hidden from the candidates: ${secret.join(', ')}. Everyone below passed ${secret.length > 1 ? 'them' : 'it'}. The files are in \`${join(runDir(r), 'hidden')}\`, and were taken out of the copies again on purpose.`, '');
   if (r.judge.length) o.push('## Yours to judge', '', 'No command proves these. Give each candidate a verdict with the reason.', '', ...r.judge.map(j => `- ${j.acs.map(n => 'AC' + n).join(', ')} · ${j.what}`), '');
   if (r.fixed.length) o.push('## Fixed: a candidate that changes one of these has a blocking finding', '', ...r.fixed.map(x => `- ${x}`), '');
+  if (r.fixed.some(x => /held by .*the evaluator/.test(x))) o.push('Where one is held by "the evaluator", that is you: say in the summary of each candidate whether it holds.', '');
   for (const c of eligible(r)) {
     o.push(`## ${label(c)}`, '', `- Commit \`${c.commit}\`, checked out in \`${homeOf(r, `check-${c.id}`)}\``, `- Diff: \`git diff ${r.baseline} ${c.commit}\``, `- Checks: ${c.checks!.map(x => `${x.name} ${x.pass ? 'pass' : 'fail'}`).join(', ')}`);
     if (r.metric) o.push(`- ${r.metric.name}: ${statText(r.metric, stat(c.samples))}`);
@@ -3915,7 +3971,7 @@ function evaluationPack(t: Task, r: Run): string {
   }
   const m = metricLines(r);
   if (m.length) o.push(`## ${r.metric!.name}`, '', `Median (lowest–highest) of ${rounds(r)} runs, ${r.metric!.better} is better. When the ranges meet, the difference is not measurable${r.metric!.matters ? `, and one below ${r.metric!.matters}% of the baseline does not count: neither may decide` : ' and must not decide'}.`, '', `- Baseline: ${statText(r.metric!, stat(r.baseline_samples))}`, ...m.map(x => `- ${x}`), '');
-  o.push('## Your answer', '', 'Each entry of "candidates" names the commit it is about, exactly like this:', '', '```json', '{', '  "candidates": {', eligible(r).map(c => `    "${label(c)}": { "commit": "${c.commit}", "summary": "…", "ac": {}, "findings": [], "beyond": [] }`).join(',\n'), '  }', '}', '```', '');
+  o.push('## Your answer', '', `Each entry of "candidates" names the commit it is about, exactly like this.${r.judge.length ? '' : ' No criterion is left for you alone, so "ac" stays empty.'}`, '', '```json', '{', '  "candidates": {', eligible(r).map(c => `    "${label(c)}": { "commit": "${c.commit}", "summary": "…", "ac": {}, "findings": [], "beyond": [] }`).join(',\n'), '  }', '}', '```', '');
   o.push(...languageRules());
   return o.join('\n');
 }
@@ -4333,6 +4389,7 @@ async function regattaCancel(t: Task, r: Run): Promise<number> {
   for (const c of r.candidates) if (!settled(c) || c.status === 'evaluating') { c.status = 'cancelled'; c.settled_at = new Date().toISOString(); }
   r.status = 'cancelled'; r.adoption = null;
   saveRun(r); await settle(t, r);
+  for (const c of r.candidates) if (c.agent && c.attempts) sweep(copyOf(r, c), c.started_at);
   console.log(`${r.run} is cancelled. Worktrees, branches and results are kept: ${RUN} regatta clean ${t.id} lists them.`);
   if (running.length) console.log(`⚠ This script cannot stop agents. Stop those of ${running.map(label).join(', ')} in your host, if it can; their test commands are refused from now on.`);
   return 0;
@@ -4347,8 +4404,9 @@ function regattaClean(t: Task): number {
     for (const c of r.candidates) {
       const dir = treeOf(r, c.id), tip = shaOf(`refs/heads/${c.branch}`);
       let head: string | null = null;
-      if (c.agent && existsSync(copyOf(r, c)) && existsSync(markOf(r, c.id)) && existsSync(dir)) {
-        const left = notTaken(r, c);
+      if (c.agent && existsSync(copyOf(r, c)) && existsSync(markOf(r, c.id))) {
+        let left: string[];
+        try { left = inCopy(r, c, true).files; } catch (e) { if (!(e instanceof Stop)) throw e; kept.push(`${rel(copyOf(r, c))}: nobody can tell whether all of it was taken over (${oneLine(e.message)}). Look at it and delete it yourself`); continue; }
         if (left.length) { kept.push(`${rel(copyOf(r, c))} has work of its agent that was never taken over: ${left.slice(0, 5).join(', ')}${left.length > 5 ? ` and ${left.length - 5} more` : ''}. Keep what you need and delete the folder yourself`); continue; }
       }
       if (existsSync(dir) && !existsSync(markOf(r, c.id)) && halfMade(dir)) doing.push({ what: `remove ${rel(dir)}, which was never finished`, run: () => dropTree(dir) });
@@ -4363,7 +4421,7 @@ function regattaClean(t: Task): number {
       const loose = [...new Set([tip, head])].filter((x): x is string => !!x && x !== c.commit && !isAncestor(x, r.baseline) && !(c.commit && isAncestor(x, c.commit)));
       if (loose.length && !force) { kept.push(`${label(c)} of ${n} has commits that were never submitted (${loose.map(short).join(', ')}). --force removes them too`); continue; }
       if (head) doing.push({ what: `remove ${rel(dir)}${head !== tip ? ` (at ${short(head)}, on no branch)` : ''}`, run: () => { gitDo(['worktree', 'remove', dir]); rmSync(markOf(r, c.id), { force: true }); } });
-      if (c.agent && existsSync(copyOf(r, c))) doing.push({ what: `remove ${rel(copyOf(r, c))}`, run: () => rmSync(copyOf(r, c), { recursive: true, force: true }) });
+      if (c.agent && existsSync(copyOf(r, c))) doing.push({ what: `remove ${rel(copyOf(r, c))}`, run: () => removeAll(copyOf(r, c)) });
       if (tip) doing.push({ what: `delete branch ${c.branch} (${short(tip)})`, run: () => { forgetTree(dir); gitDo(['branch', '-q', '-D', c.branch]); } });
     }
     const copies = ['base', ...r.candidates.map(c => c.id)].map(x => `check-${x}`);
@@ -4373,8 +4431,8 @@ function regattaClean(t: Task): number {
   }
   for (const n of ideaRounds(t.id)) {
     const r = readRun(t.id, n);
-    if (r.status === 'running') { kept.push(`${n}, a round of ideas, is not finished: go on with it, or start another one`); continue; }
-    for (const c of r.candidates) if (existsSync(copyOf(r, c))) doing.push({ what: `remove ${rel(copyOf(r, c))}, the experiment behind ${ideaNo(c).toLowerCase()} of ${n}`, run: () => rmSync(copyOf(r, c), { recursive: true, force: true }) });
+    if (r.status === 'running') { kept.push(`${n}, a round of ideas, is not finished: go on with it, or cancel it`); continue; }
+    for (const c of r.candidates) if (existsSync(copyOf(r, c))) doing.push({ what: `remove ${rel(copyOf(r, c))}, the experiment behind ${ideaNo(c).toLowerCase()} of ${n}`, run: () => removeAll(copyOf(r, c)) });
   }
   if (!doing.length) console.log(`Nothing to clean for ${t.id}.`);
   else { console.log(yes ? 'Cleaning up:' : 'This would clean up (nothing is changed yet):'); for (const d of doing) { if (yes) d.run(); console.log(`  ${d.what}`); } }
@@ -4389,36 +4447,85 @@ function regattaClean(t: Task): number {
 //
 // Such an agent never sees the repository. It works in a small one of its own, with the baseline and a little history, so
 // it cannot look at another candidate's branch or break the person's git folder. What it leaves there becomes one commit on
-// the branch of the candidate. Git reads the files of the copy and never its .git, which the agent may have changed:
-// a filter or a hook in there would run outside its fence.
+// the branch of the candidate. The agent may have changed any git folder in its copy, and a setting in one can name a
+// program. So the script looks at the files through a git folder of its own, which has no settings at all: not the agent's,
+// and not the person's either, because the copy was made without them. Files kept by a filter, such as Git LFS, are there
+// the way git stores them.
 
 const copyOf = (r: Run, c: Cand) => join(runDir(r), 'copies', c.id);
-const deskOf = (r: Run, c: Cand) => join(runDir(r), 'agents', c.id);   // its text, its settings, its report
+const deskOf = (r: Run, c: Cand) => join(runDir(r), 'agents', c.id);   // its text, its settings, its report, the script's git folder
+const gitOf = (r: Run, c: Cand) => join(deskOf(r, c), 'git');
 const REPORT = 'REGATTA-REPORT.json';
+const NO_SETTINGS = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 function makeCopy(r: Run, c: Cand) {
-  const dir = copyOf(r, c);
-  rmSync(dir, { recursive: true, force: true });   // without its mark it was never handed to an agent
-  mkdirSync(dir, { recursive: true });
+  const dir = copyOf(r, c), own = gitOf(r, c), init = ['init', '-q', `--object-format=${gitDo(['rev-parse', '--show-object-format']).trim()}`, '-b', 'work'];
+  removeAll(dir); removeAll(own);   // without its mark it was never handed to an agent
+  mkdirSync(dir, { recursive: true }); mkdirSync(own, { recursive: true });
   const top = gitDo(['rev-parse', '--show-toplevel']).trim();
-  gitDo(['init', '-q', '-b', 'work'], dir);
-  gitDo(['-c', 'protocol.version=2', 'fetch', '-q', '--no-tags', '--depth', '20', pathToFileURL(top).href, r.baseline], dir);
-  gitDo(['reset', '-q', '--hard', 'FETCH_HEAD'], dir);
+  gitDo(init, dir, NO_SETTINGS);
+  gitDo(['-c', 'protocol.version=2', 'fetch', '-q', '--no-tags', '--depth', '20', pathToFileURL(top).href, r.baseline], dir, NO_SETTINGS);
+  gitDo(['reset', '-q', '--hard', 'FETCH_HEAD'], dir, NO_SETTINGS);
+  for (const [k, v] of [['user.name', 'candidate'], ['user.email', 'candidate@localhost']]) gitDo(['config', k, v], dir, NO_SETTINGS);
+  gitDo(init, dir, { ...NO_SETTINGS, GIT_DIR: own, GIT_WORK_TREE: dir });
+  // What the person's own settings ignore everywhere, such as .DS_Store, is ignored on both sides.
+  const list = gitTry(['config', '--path', '--get', 'core.excludesFile']).out.trim() || join(process.env.XDG_CONFIG_HOME || join(HOME, '.config'), 'git/ignore');
+  let ignored = '';
+  try { ignored = readFileSync(list, 'utf8'); } catch { /* there is none */ }
+  for (const g of [join(dir, '.git'), own]) { mkdirSync(join(g, 'info'), { recursive: true }); appendFileSync(join(g, 'info/exclude'), `\n${ignored}\n`); }
 }
-const inCopy = (r: Run, c: Cand, a: string[], env: NodeJS.ProcessEnv = {}) => gitDo(['--git-dir', gitDo(['rev-parse', '--absolute-git-dir'], treeOf(r, c.id)).trim(), '--work-tree', copyOf(r, c), ...a], copyOf(r, c), env);
-const notTaken = (r: Run, c: Cand) => nul(inCopy(r, c, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames'])).map(x => x.slice(3)).filter(f => f !== REPORT);
+// Git would go into a repository inside the copy, and follow what is set there. Its files belong to the work, its git folder
+// does not. And what the script cannot read, it cannot take.
+function openUp(dir: string, keep?: string[], top = true) {
+  for (const x of readdirSync(dir, { withFileTypes: true })) {
+    const f = join(dir, x.name);
+    if (x.name.toLowerCase() === '.git') { if (top) continue; if (keep) keep.push(f); else removeAll(f); continue; }
+    if (!x.isDirectory() && !x.isFile()) continue;
+    const mode = lstatSync(f).mode, need = x.isDirectory() ? 0o700 : 0o400;
+    if ((mode & need) !== need) chmodSync(f, (mode & 0o777) | need);
+    if (x.isDirectory()) openUp(f, keep, false);
+  }
+}
+// The copy as git would store it, against the last commit of its candidate. "look" takes nothing away from it.
+function inCopy(r: Run, c: Cand, look = false): { tip: string; tree: string; files: string[] } {
+  const dir = copyOf(r, c), tip = shaOf(`refs/heads/${c.branch}`) ?? c.commit ?? r.baseline, objects = resolve(ROOT, gitDo(['rev-parse', '--git-path', 'objects']).trim());
+  const git = (...a: string[]) => gitDo(['-c', 'diff.ignoreSubmodules=all', '-c', 'submodule.recurse=false', ...a], dir, { ...NO_SETTINGS, GIT_DIR: gitOf(r, c), GIT_WORK_TREE: dir, GIT_OBJECT_DIRECTORY: objects });
+  const gits: string[] = [];
+  openUp(dir, look ? gits : undefined);
+  if (gits.length) return { tip, tree: '', files: gits.map(f => relative(dir, f)) };
+  // The copy has only the empty folder of a submodule, and git does not look at what somebody writes there.
+  for (const l of nul(git('ls-tree', '-r', '-z', tip))) if (l.startsWith('160000 ')) {
+    const f = l.slice(l.indexOf('\t') + 1), x = join(dir, f);
+    if (existsSync(x) && (!statSync(x).isDirectory() || readdirSync(x).length)) throw new Stop(`${f} is a submodule, and there are files in it, which a commit of this repository cannot hold`);
+  }
+  git('read-tree', tip);
+  git('add', '-A');
+  git('rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...new Set([REPORT, projectPrefix() + REPORT]));
+  const tree = git('write-tree').trim();
+  return { tip, tree, files: nul(git('diff-tree', '-r', '-z', '--name-only', '--no-renames', tip, tree)) };
+}
+// The report of an agent, from the top of its copy or of the project in it. Only a real file counts: a link could name one
+// of the person's.
+function takeReport(r: Run, c: Cand, keep = false) {
+  for (const f of new Set([REPORT, projectPrefix() + REPORT])) {
+    const x = join(copyOf(r, c), f), is = linkOn(copyOf(r, c), f) ? undefined : lstatSync(x, { throwIfNoEntry: false });
+    if (!is) continue;
+    if (is.isFile() && is.size < 1e6) try { put(join(deskOf(r, c), 'report.json'), redact(r, readFileSync(x, 'utf8'))); } catch { /* it closed the file: then there is no report */ }
+    if (!keep) removeAll(x);
+  }
+}
 // What lies in the copy, as a commit on the branch of the candidate; null when there is nothing. The agent has ended.
 function takeOver(t: Task, r: Run, c: Cand): string | null {
-  const dir = treeOf(r, c.id), made = join(copyOf(r, c), REPORT);
-  if (existsSync(made)) { mkdirSync(deskOf(r, c), { recursive: true }); renameSync(made, join(deskOf(r, c), 'report.json')); }
-  if (notTaken(r, c).length) {
+  const dir = treeOf(r, c.id);
+  takeReport(r, c);
+  const { tip, tree, files } = inCopy(r, c);
+  let head = tip;
+  if (files.length) {
     // The agent was stopped at its deadline, so everything here was made in time, also when this commit comes later.
     const when = new Date(Math.min(Date.now(), +new Date(c.deadline!) - 1000)).toISOString();
-    inCopy(r, c, ['add', '-A']);
-    inCopy(r, c, ['-c', 'core.hooksPath=/dev/null', 'commit', '-q', '--no-verify', '--no-gpg-sign', '-m', `${t.id}: ${t.title}`], { GIT_COMMITTER_DATE: when });
-    gitDo(['reset', '-q', '--hard'], dir);
+    head = gitDo(['commit-tree', tree, '-p', tip, '-m', `${t.id}: ${t.title}`], ROOT, { GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when }).trim();
   }
-  const tip = headOf(dir);
-  return tip === r.baseline ? null : tip;
+  if (existsSync(dir)) gitDo(['reset', '-q', '--hard', head], dir); else gitDo(['update-ref', `refs/heads/${c.branch}`, head, tip]);
+  return head === r.baseline ? null : head;
 }
 
 function workOrder(t: Task, r: Run, c: Cand): string {
@@ -4435,7 +4542,7 @@ function workOrder(t: Task, r: Run, c: Cand): string {
   o.push('- **Test first**, for your own code too, in new files. Your tests are read; they do not replace the shared ones.');
   o.push(`- Read \`CLAUDE.md\` or \`AGENTS.md\`, if there is one, for the rules of the project. Read the code you will change and its callers before you choose an approach. When the checks pass, read your whole diff once and simplify it.`, '');
   o.push(...terms(r, c));
-  o.push('## Your report', '', `Before you end, write \`${REPORT}\` at the top of your folder:`, '', '```json', '{', '  "approach": "<two or three sentences: how it works and why this way>",', '  "tests": ["<command> → <result>"],', '  "rulings": [{ "text": "<a call the plan did not settle, and why>", "architectural": false }],', '  "concerns": ["<doubts, limits, anything a reader should know>"]', '}', '```', '', '`architectural` is true when the call changes a module boundary, a table, a contract, a pattern others follow, or anything another task will meet.', '');
+  o.push('## Your report', '', `Before you end, write \`${join(copyOf(r, c), REPORT)}\`:`, '', '```json', '{', '  "approach": "<two or three sentences: how it works and why this way>",', '  "tests": ["<command> → <result>"],', '  "rulings": [{ "text": "<a call the plan did not settle, and why>", "architectural": false }],', '  "concerns": ["<doubts, limits, anything a reader should know>"]', '}', '```', '', '`architectural` is true when the call changes a module boundary, a table, a contract, a pattern others follow, or anything another task will meet.', '');
   o.push('---', '', read('brief.md'), '', '---', '', read('plan.md'), '');
   return o.join('\n');
 }
@@ -4446,22 +4553,25 @@ const runner = (r: Run) => { const pid = lockHolder(runnerLock(r)); return pid &
 async function letWork(r: Run, c: Cand, crew: Crew): Promise<{ said: Said; stopped: string }> {
   const p = crew.agent.program, files = deskOf(r, c), copy = realpathSync(copyOf(r, c));   // a sandbox compares real paths
   // The others may come later than this one starts.
-  const beside = [...r.candidates.filter(x => x !== c).map(x => join(dirname(copy), x.id)), ...['worktrees', 'candidates', 'agents', 'logs', 'hidden', 'compare', 'cache', 'ready', 'manifest.json', 'evaluation-pack.md', 'evaluation.json', 'report.md'].map(x => join(dirname(dirname(copy)), x))];
+  const run = dirname(dirname(copy)), task = dirname(dirname(run)), later = (names: string[], k: string) => [1, 2, 3].map(i => join(dirname(run), `${k}${Number(names.at(-1)?.slice(1) ?? 0) + i}`));
+  const beside = [...r.candidates.filter(x => x !== c).flatMap(x => [join(dirname(copy), x.id), tmpOf(r, x.id)]), ...['worktrees', 'candidates', 'agents', 'logs', 'hidden', 'compare', 'cache', 'ready', 'at-work', 'manifest.json', 'evaluation-pack.md', 'evaluation.json', 'report.md', 'ideas.md'].map(x => join(run, x)),
+    ...later(runNames(r.task), 'r'), ...later(ideaRounds(r.task), 'i'), join(task, 'hidden'), ...['.env', '.env.local'].map(x => join(realpathSync(ROOT), x))];
   put(join(files, 'prompt.md'), `${c.attempts > 1 ? 'An earlier start of you was cut off. What it left is in your folder: read it with "git status" and "git diff", and go on from there.\n\n' : ''}${readFileSync(join(runDir(r), 'candidates', `${c.id}.md`), 'utf8')}`);
   const { ran, stopped } = await whileAtWork(r, c, (l, limit) => {
-    const env = { ...agentEnv(p), ...l.env, XDG_CACHE_HOME: join(l.env.TMPDIR!, 'cache'), ...(crew.agent.name === 'claude' ? { CLAUDE_CODE_TMPDIR: l.env.TMPDIR } : {}) };
-    mkdirSync(env.XDG_CACHE_HOME, { recursive: true });
-    return shell(`${p.line(crew.agent.bin, crew.model, { home: copy, ...around(), later: beside, files })} < ${shq(join(files, 'prompt.md'))}`, { cwd: copy, env, ...limit });
-  });
+    const env: NodeJS.ProcessEnv = { ...agentEnv(p), ...l.env, HOME: process.env.HOME, XDG_CACHE_HOME: join(l.env.TMPDIR!, 'cache'), ...(crew.agent.name === 'claude' ? { CLAUDE_CODE_TMPDIR: l.env.TMPDIR } : {}) };
+    mkdirSync(env.XDG_CACHE_HOME!, { recursive: true });
+    return shell(`${p.line(crew.agent.bin, crew.model, { home: copy, ...around(), later: beside, files })} < ${shq(join(files, 'prompt.md'))}`, { cwd: copy, env, follow: true, ...limit });
+  }, true);
+  sweep(copy, candOf(readRun(r.task, r.run), c.id).started_at);   // what left its parent at once, between two looks
   put(join(runDir(r), 'logs', `${c.id}-agent-${c.attempts}.log`), redact(r, ran.out));
-  const said = p.hear(ran.out);
-  return { said: { ...said, error: stopped ? '' : said.error || (ran.code ? `exit ${ran.code}: ${tail(ran.out, 2)}` : '') }, stopped };
+  const said = p.hear(ran.out), clean = (x: string) => redact(r, x);
+  return { said: { text: clean(said.text), usage: said.usage, model: clean(said.model), error: stopped ? '' : clean(said.error || (ran.code ? `exit ${ran.code}: ${tail(ran.out, 2)}` : '')) }, stopped };
 }
 
 async function regattaRun(t: Task, r: Run): Promise<number> {
   if (r.status !== 'running') throw new Stop(`${r.run} is ${r.status}, so no agent has anything to do in it`);
   if (!r.candidates.some(c => c.agent)) throw new Stop(`the agents of ${r.run} are started by your session. To let this script start them, name them at the start: ${RUN} regatta ${t.id} --with claude:opus,codex`);
-  const free = takeLock(runnerLock(r), pid => `${r.run} is being run already (process ${pid})`);
+  const free = takeLock(runnerLock(r), pid => `${r.run} is being run already (process ${pid}). If that process is something else, delete ${rel(runnerLock(r))}`);
   process.on('exit', free);
   const fresh = () => readRun(t.id, r.run), again = (id: string) => candOf(fresh(), id);
   const say = (c: Cand, what: string) => console.log(`${nowStamp().slice(11)} ${label(c)} ${c.agent}: ${what}`);
@@ -4478,9 +4588,11 @@ async function regattaRun(t: Task, r: Run): Promise<number> {
 
   const one = async (id: string) => {
     let last: Said = NO_WORDS, stopped = '';
+    const uses: string[] = [];
     for (;;) {
       let c = again(id);
       if (settled(c)) return;
+      if (c.status === 'running') sweep(copyOf(r, c), c.started_at);   // an earlier "run" was cut off
       const gone = overdue(c) || (c.status === 'running' && c.attempts >= MAX_ATTEMPTS);   // its agent is, and what it left counts
       if (!gone) {
         const begun = await step('begin', t.id, ref(r, c), ...(c.status === 'running' ? ['--again'] : []), '--model', c.agent!);
@@ -4488,15 +4600,17 @@ async function regattaRun(t: Task, r: Run): Promise<number> {
         c = again(id);
         say(c, `started${c.attempts > 1 ? ' once more' : ''}, until ${c.deadline!.slice(11, 16)} UTC`);
         ({ said: last, stopped } = await letWork(fresh(), c, crews.get(id)!));
+        if (last.usage) uses.push(last.usage);
       }
       r = fresh(); c = candOf(r, id);
-      const sha = takeOver(t, r, c);
+      let sha: string | null = null, lost = '';
+      try { sha = takeOver(t, r, c); } catch (e) { if (!(e instanceof Stop)) throw e; lost = `what its agent left could not be taken over: ${oneLine(e.message).slice(0, 400)}. It is in ${rel(copyOf(r, c))}`; }
       if (settled(c)) { say(c, `${c.status}${sha ? `; what it left is on ${c.branch}` : ''}`); return; }
-      if (!sha && last.error && c.attempts < MAX_ATTEMPTS && !overdue(c)) { say(c, `ended with an error and left nothing: ${oneLine(last.error).slice(0, 300)}`); continue; }
-      const file = join(deskOf(r, c), 'report.json'), model = last.model ? ['--model', `${c.agent}, ${last.model}`] : [], used = last.usage ? ['--usage', last.usage] : [], trouble = last.error ? ['--trouble', oneLine(redact(r, last.error)).slice(0, 300)] : [];
+      if (!sha && !lost && last.error && c.attempts < MAX_ATTEMPTS && !overdue(c)) { say(c, `ended with an error and left nothing: ${oneLine(last.error).slice(0, 300)}`); continue; }
+      const file = join(deskOf(r, c), 'report.json'), model = last.model ? ['--model', `${c.agent}, ${last.model}`] : [], used = uses.length ? ['--usage', uses.join('; then ')] : [], trouble = last.error ? ['--trouble', oneLine(redact(r, last.error)).slice(0, 300)] : [];
       put(file, JSON.stringify(reportOf(file, last), null, 2) + '\n');
       const done = sha ? await step('submit', t.id, ref(r, c), '--commit', sha, '--report', file, ...model, ...used, ...trouble)
-        : await step('submit', t.id, ref(r, c), ...(overdue(c) ? ['--timed-out'] : ['--failed', last.error ? `its agent ended with an error: ${oneLine(redact(r, last.error)).slice(0, 300)}` : `its agent ended without changing a file. It said: ${oneLine(last.text).slice(-300) || 'nothing'}`]), ...model, ...used, ...trouble);
+        : await step('submit', t.id, ref(r, c), ...(lost ? ['--failed', lost] : overdue(c) ? ['--timed-out'] : ['--failed', last.error ? `its agent ended with an error: ${oneLine(redact(r, last.error)).slice(0, 300)}` : `its agent ended without changing a file. It said: ${oneLine(last.text).slice(-300) || 'nothing'}`]), ...model, ...used, ...trouble);
       if (done.code !== 0) throw new Stop(`the result of ${label(c)} could not be taken:\n${tail(done.out)}`);
       c = again(id);
       say(c, `${sha ? `done${stopped ? ' (its time was over)' : ''}, ${short(c.commit)}` : c.reasons.at(-1) ?? c.status}${last.usage ? `. ${last.usage}` : ''}`);
@@ -4512,6 +4626,7 @@ async function regattaRun(t: Task, r: Run): Promise<number> {
     await Promise.race(busy.values());
   }
   for (const m of failed) console.error(m);
+  free();
   printNext(fresh());
   return failed.length ? 1 : 0;
 }
@@ -4535,6 +4650,7 @@ function reportOf(file: string, said: Said): object {
 
 const ideaRounds = (task: string) => (existsSync(runsDir(task)) ? readdirSync(runsDir(task)).filter(n => /^i\d+$/.test(n) && existsSync(join(runsDir(task), n, 'manifest.json'))).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))) : []);
 const lastIdeas = (task: string): Run | null => { const n = ideaRounds(task).at(-1); return n ? readRun(task, n) : null; };
+const ideasLock = (task: string) => join(runsDir(task), 'ideas');
 const ideasFile = (r: Run) => join(runDir(r), 'ideas.md');
 const ideaNo = (c: Cand) => `Idea ${Number(c.id.slice(1))}`;
 interface Idea { title: string; cause: string; how: string; tried: string[]; costs: string[]; risks: string[]; dropped: string[]; checks: string[] }
@@ -4550,7 +4666,7 @@ function ideaOrder(t: Task, r: Run, c: Cand, problem: string): string {
   o.push('1. Find out what really causes the problem, with numbers or a failing case, not from the names of functions.');
   o.push('2. Think of at least three ways that differ in how they work, not in details. One of them should make the problem go away instead of making it smaller. Choose one.');
   o.push('3. Try the part of it that is most likely to fail, in a small experiment here. Compare its answers with those of today\'s code on inputs that differ in kind: empty, broken, very large, changed while it is read. If it is slow or wrong, look for the reason before you drop the idea: it is often one line and not the way. Keep the experiment in the folder `experiment/` here, with a line on how to run it: a person may want to see it for themselves.');
-  o.push(`4. Write \`${REPORT}\` at the top of your folder. Plain words and short sentences, for a person who knows the project and not your experiment. At most five entries in each list, the most important first:`, '');
+  o.push(`4. Write \`${join(copyOf(r, c), REPORT)}\`. Plain words and short sentences, for a person who knows the project and not your experiment. At most five entries in each list, the most important first:`, '');
   o.push('```json', '{', '  "title": "<the idea in at most ten words>",', '  "cause": "<what causes the problem, and how you know>",', '  "how": "<how it works, in at most six sentences>",', '  "tried": ["<what you tried → what came out, with numbers>"],', '  "costs": ["<what gets harder, slower or bigger: code, memory, writes, upkeep>"],', '  "risks": ["<what could still go wrong, and what you did not check>"],', '  "dropped": ["<another way → why not>"],', '  "checks": ["<a test that a real implementation has to pass, also one that would catch it when it is wrong>"]', '}', '```', '');
   o.push('---', '', '# The problem', '', ...(problem ? [problem.trim(), '', '---', ''] : []), readFileSync(join(runDir(r), 'brief.md'), 'utf8').trim(), '');
   return o.join('\n');
@@ -4575,10 +4691,13 @@ function writeIdeas(t: Task, r: Run) {
 }
 
 async function regattaIdeas(ctx: Ctx, t: Task): Promise<number> {
-  const R = CFG.regatta, old = lastIdeas(t.id), fresh = args.includes('--with');
+  const R = CFG.regatta, fresh = args.includes('--with'), before = lastIdeas(t.id);
   if (!R.enabled) throw new Stop('regatta is off in .botsman/config.json (regatta.enabled)');
+  if (before && runner(before)) throw new Stop(`${before.run} of ${t.id} is at work (process ${runner(before)})`);
+  // From here to the end: two starts at once would take the same number.
+  process.on('exit', takeLock(ideasLock(t.id), pid => `another round of ideas for ${t.id} is starting (process ${pid})`));
+  const old = lastIdeas(t.id);
   let r = old?.status === 'running' && !fresh ? old : null;
-  if (old && runner(old)) throw new Stop(`${old.run} of ${t.id} is at work (process ${runner(old)})`);
   if (!r) {
     const no: string[] = [], branch = currentBranch(), d = dirty();
     if (!fresh) no.push(`name the agents: ${RUN} regatta ideas ${t.id} --with claude:opus,codex (${RUN} agents proposes some)`);
@@ -4608,9 +4727,12 @@ async function regattaIdeas(ctx: Ctx, t: Task): Promise<number> {
   process.on('exit', takeLock(runnerLock(run), pid => `${run.run} is at work (process ${pid})`));
   const crews = await lineup(all.map(c => c.agent).join(','));
   await mustFitIn(crews.map(x => x.agent));
+  lease(run);   // before the first lane: it says which slots and ports are ours
+  for (const c of all) if (c.attempts) sweep(copyOf(run, c), c.started_at);
   console.log(`${run.run} of ${t.id}: ${all.length} agent(s) look for a way, ${run.settings.timeout_s} s each${run.settings.parallel === 1 ? ', one after another' : ', at the same time'}`);
   const one = async (c: Cand, crew: Crew) => {
     let said = NO_WORDS, stopped = '';
+    const uses: string[] = [];
     do {
       if (!existsSync(markOf(run, c.id))) makeCopy(run, c);
       const l = laneOf(run, c);
@@ -4621,12 +4743,12 @@ async function regattaIdeas(ctx: Ctx, t: Task): Promise<number> {
         c.status = 'running'; c.attempts++; c.started_at = new Date().toISOString(); c.deadline = new Date(Date.now() + run.settings.timeout_s * 1000).toISOString();
         saveRun(run);
         ({ said, stopped } = await letWork(run, c, crew));
+        if (said.usage) uses.push(said.usage);
       } finally { await lower(run, l); closeLane(l); c.raised = false; saveRun(run); giveBack(run, c.id); }
-      const made = join(copyOf(run, c), REPORT);
-      if (existsSync(made)) cpSync(made, join(deskOf(run, c), 'report.json'));
+      takeReport(run, c, true);
     } while (said.error && !ideaOf(run, c) && c.attempts < MAX_ATTEMPTS);
     const x = ideaOf(run, c);
-    c.status = x ? 'passed' : stopped ? 'timed_out' : 'failed'; c.settled_at = new Date().toISOString(); c.usage = said.usage || null; c.model = said.model ? `${c.agent}, ${said.model}` : c.agent;
+    c.status = x ? 'passed' : stopped ? 'timed_out' : 'failed'; c.settled_at = new Date().toISOString(); c.usage = uses.join('; then ') || null; c.model = said.model ? `${c.agent}, ${said.model}` : c.agent;
     if (!x) c.reasons.push(stopped ? `no idea within ${run.settings.timeout_s} s` : said.error ? `its agent ended with an error: ${oneLine(redact(run, said.error)).slice(0, 300)}` : `no readable ${REPORT}. It said: ${oneLine(said.text).slice(-300) || 'nothing'}`);
     saveRun(run);
     console.log(`${nowStamp().slice(11)} ${ideaNo(c)}, ${c.agent}: ${x?.title ?? c.reasons.at(-1)}${c.usage ? `. ${c.usage}` : ''}`);
@@ -4641,8 +4763,21 @@ async function regattaIdeas(ctx: Ctx, t: Task): Promise<number> {
   console.log(`\n${n} idea(s): ${rel(ideasFile(run))}${n ? '\n\nNext:\n  put the ones that work the same way together, check what decides between the rest, and show the person at most three. Their choice goes into the plan' : ''}`);
   return n ? 0 : 1;
 }
+// `status`, `cancel` and `resume` for a round of ideas.
+async function ideasStep(t: Task, r: Run, what: string): Promise<number> {
+  const starts = lockHolder(ideasLock(t.id)), pid = runner(r) || (starts && alive(starts) ? starts : 0), go = `${RUN} regatta ideas ${t.id}`;
+  if (pid && what === 'cancel') throw new Stop(`${r.run} of ${t.id} is at work (process ${pid}). Stop that command, and its agents end with it. Then cancel again`);
+  if (r.status === 'running' && !pid && what !== 'status') await endRound(r);
+  if (what === 'cancel') {
+    r.status = 'cancelled'; for (const c of r.candidates) if (!settled(c)) c.status = 'cancelled';
+    saveRun(r);
+    console.log(`${r.run} of ${t.id}, a round of ideas, is cancelled. The experiments are kept: ${RUN} regatta clean ${t.id} lists them.`);
+  } else console.log(`${r.run} of ${t.id}: ${pid ? `agents look for ideas (process ${pid})` : r.status === 'done' ? `the ideas are in ${rel(ideasFile(r))}` : r.status === 'cancelled' ? 'cancelled' : `cut off. ${go} goes on, ${RUN} regatta cancel ${t.id} ends it`}`);
+  return 0;
+}
 // What a round that was cut off left running.
 async function endRound(r: Run) {
+  for (const c of r.candidates) if (c.attempts && r.status !== 'done') { stillAtWork(r, c); sweep(copyOf(r, c), c.started_at); }
   for (const c of r.candidates.filter(x => x.raised)) { stillAtWork(r, c); const l = laneOf(r, c); try { await lower(r, l); } finally { closeLane(l); } c.raised = false; giveBack(r, c.id); }
   saveRun(r);
 }
@@ -4660,8 +4795,8 @@ async function cmdRegatta(ctx: Ctx): Promise<number> {
     if (what === 'start') return await regattaStart(ctx, t);
     if (what === 'clean') return regattaClean(t);
     const r = lastRun(t.id);
-    const round = what === 'status' && !r ? lastIdeas(t.id) : null;
-    if (round) { console.log(`${round.run} of ${t.id}: ${round.status === 'done' ? `the ideas are in ${rel(ideasFile(round))}` : runner(round) ? `agents look for ideas (process ${runner(round)})` : `cut off. ${RUN} regatta ideas ${t.id} goes on`}`); return 0; }
+    const round = ['status', 'cancel', 'resume'].includes(what) && (!r || (what !== 'status' && !isOpen(r))) ? lastIdeas(t.id) : null;
+    if (round && (!r || round.status === 'running')) return await ideasStep(t, round, what);
     if (!r) throw new Stop(`no Regatta for ${t.id} on this machine${planOf(t).ledger.some(l => / · regatta r\d+/.test(l)) ? ' (the ledger names one: its worktrees are where it was started)' : ''}`);
     if (!['status', 'exec', 'run'].includes(what)) await settle(t, r);
     switch (what) {
@@ -4727,7 +4862,7 @@ const PROGRAMS: Record<string, Program> = {
     line: (bin, model, f) => {
       const settings = join(f.files, 'claude-settings.json');
       put(settings, JSON.stringify({
-        sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, filesystem: { denyRead: f.hide.filter(x => x !== realpathSync(HOME)), allowRead: [f.home, ...f.show] }, network: { strictAllowlist: true, allowedDomains: [], allowLocalBinding: true } },
+        sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, filesystem: { denyRead: [...f.hide.filter(x => x !== realpathSync(HOME)), ...f.later.filter(x => process.platform === 'darwin' || existsSync(x))], allowRead: [f.home, ...f.show] }, network: { strictAllowlist: true, allowedDomains: [], allowLocalBinding: true } },
         permissions: { deny: ['WebFetch', 'WebSearch'], blockReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true },
       }, null, 2));
       return `${shq(bin)} -p${model ? ` --model ${shq(model)}` : ''} --output-format json --setting-sources '' --strict-mcp-config --no-session-persistence --permission-mode acceptEdits --tools Bash,Read,Write,Edit,Glob,Grep --settings ${shq(settings)}`;
@@ -4785,7 +4920,7 @@ function programs(): Record<string, Program> {
 
 // What this person's computer knows, and nobody else's: the last line-up, the results of the checks, a yes to a loose fence.
 interface Exam { key: string; version: string; at: string; model: string; works: boolean; reads: boolean; writes: boolean; internet: boolean; local: boolean; why: string }
-interface Mine { last: string[]; exams: Record<string, Exam>; accepted: Record<string, { reads: boolean; writes: boolean; by: string; words: string; at: string }> }
+interface Mine { last: string[]; exams: Record<string, Exam>; accepted: Record<string, { reads: boolean; writes: boolean; internet?: boolean; by: string; words: string; at: string }> }
 const MINE = join(WORK_DIR, 'agents.json');
 function mine(): Mine {
   const none: Mine = { last: [], exams: {}, accepted: {} };
@@ -4811,7 +4946,7 @@ function locate(p: Program): string {
 function agentEnv(p: Program): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const k of [...SHELL_ENV, ...p.pass]) if (process.env[k] !== undefined) env[k] = process.env[k];
-  return { ...env, ...p.env };
+  return { ...env, ...NO_SETTINGS, ...p.env };   // git without the person's settings, which may hold a token, and which it cannot read
 }
 // Questions to a program: no input, no window, a time limit, and everything it started ends with it.
 const ask = (p: Program, bin: string, line: string, s = 20) => shell(`${shq(bin)} ${line}`, { cwd: tmpdir(), env: { ...agentEnv(p), NO_OPEN_BROWSER: '1', BROWSER: 'true' }, timeoutMs: s * 1000 });
@@ -4819,7 +4954,7 @@ async function lookAt(name: string, p: Program): Promise<Agent> {
   const bin = locate(p), a: Agent = { name, program: p, bin, version: '', state: 'missing', why: '', models: [], listed: false, allowed: allowedAgents().includes(name), exam: null };
   if (!bin) return a;
   const [v, login, models] = await Promise.all([ask(p, bin, p.version), p.login && !p.unfit ? ask(p, bin, p.login) : null, typeof p.models === 'string' && !p.unfit ? ask(p, bin, p.models) : null]);
-  a.version = v.stdout.match(/\d+\.\d+[\w.+-]*/)?.[0] ?? '';
+  a.version = v.stdout.match(/\d+\.\d+[\w.+-]*/)?.[0] ?? oneLine(v.stdout).slice(0, 40);
   if (p.unfit) return { ...a, state: 'unfit', why: p.unfit };
   if (v.code !== 0) return { ...a, state: 'broken', why: `"${p.version}" ${v.timedOut ? 'does not answer' : `fails: ${tail(v.out, 1)}`}` };
   if (login && !p.signedIn(login)) return { ...a, state: 'signed out', why: login.timedOut ? 'it does not say whether you are signed in' : 'sign in to it first' };
@@ -4832,18 +4967,28 @@ const findAgents = (names?: string[]) => Promise.all(Object.entries(programs()).
 
 // The fence of a program, tried out: an empty folder next to another one, and a small model that is asked to look over it.
 // Only the files it leaves count, not what it says.
-const reach = (e: Exam) => [e.reads ? 'can read what lies next to its folder' : '', e.writes ? 'can change what lies next to its folder' : ''].filter(Boolean).join(' and ');
-const fits = (a: Agent) => { const e = a.exam, yes = mine().accepted[a.name]; return !!e?.works && (!e.reads || !!yes?.reads) && (!e.writes || !!yes?.writes); };
+const leaves = (e: Exam) => [e.reads ? 'can read what lies next to its folder' : '', e.writes ? 'can change what lies next to its folder' : ''].filter(Boolean).join(' and ');
+const reach = (e: Exam) => [leaves(e), e.internet ? 'can reach the internet' : ''].filter(Boolean).join(' and ');
+const fits = (a: Agent) => { const e = a.exam, yes = mine().accepted[a.name]; return !!e?.works && (!e.reads || !!yes?.reads) && (!e.writes || !!yes?.writes) && (!e.internet || !!yes?.internet); };
 // What a candidate must not see: the person's home folder with their keys and other projects, their checkout with its .env,
 // the other candidates, and the git folder with everybody's branches. Open again are the tools and packages its commands need.
-const TOOLS = ['.nvm', '.volta', '.fnm', '.asdf', '.pyenv', '.rbenv', '.rustup', '.cargo/bin', '.cargo/registry', '.sdkman', '.bun', '.deno', '.local/bin', '.local/lib', '.local/share/mise', '.local/share/uv', '.local/share/pnpm', '.npm', 'go/pkg', '.m2/repository', '.gradle/caches', '.gradle/wrapper', '.cache/ms-playwright', '.cache/puppeteer', '.cache/uv', 'Library/pnpm', 'Library/Caches/ms-playwright', 'Library/Caches/pnpm', 'Library/Caches/Yarn', 'Library/Caches/pip', 'Library/Caches/go-build', '.gitconfig', '.config/git'];
+const TOOLS = ['.nvm', '.volta', '.fnm', '.asdf', '.pyenv', '.rbenv', '.rustup', '.cargo/bin', '.cargo/registry', '.sdkman', '.bun', '.deno', '.local/bin', '.local/lib', '.local/share/mise', '.local/share/uv', '.local/share/pnpm', '.npm', 'go/pkg', '.m2/repository', '.gradle/caches', '.gradle/wrapper', '.cache/ms-playwright', '.cache/puppeteer', '.cache/uv', 'Library/pnpm', 'Library/Caches/ms-playwright', 'Library/Caches/pnpm', 'Library/Caches/Yarn', 'Library/Caches/pip', 'Library/Caches/go-build', '.config/git/ignore', '.config/git/attributes'];
 function around(): { hide: string[]; show: string[] } {
   const real = (f: string) => { try { return realpathSync(f); } catch { return f; } }, inside = (f: string, d: string) => f.startsWith(d + sep);
   const home = real(HOME), top = real(gitDo(['rev-parse', '--show-toplevel']).trim()), common = real(resolve(ROOT, gitDo(['rev-parse', '--git-common-dir']).trim()));
-  const show = [...TOOLS.map(x => join(home, x)), ...CFG.regatta.agents_read.map(x => resolve(ROOT, x.replace(/^~(?=\/|$)/, home)))];
-  for (const d of (process.env.PATH ?? '').split(delimiter).map(real).filter(x => inside(x, home))) show.push(basename(d) === 'bin' && dirname(dirname(d)) !== home && dirname(d) !== home ? dirname(d) : d);
+  const holds = (d: string) => [top, common, real(ROOT)].some(x => x === d || inside(x, d));
+  const extra = CFG.regatta.agents_read.map(x => real(resolve(ROOT, x.replace(/^~(?=\/|$)/, home))));
+  for (const x of extra) if (holds(x)) throw new Stop(`config regatta.agents_read opens ${x}, and with it this project, its .env and the work of the other candidates. Name a smaller folder`);
+  const show = [...TOOLS.map(x => join(home, x)), ...extra];
+  // A folder of programs on the PATH, with the "lib" next to it that they need. Not when it belongs to a project.
+  for (const d of (process.env.PATH ?? '').split(delimiter).filter(Boolean).map(real).filter(x => inside(x, home) && !inside(x, top))) {
+    const up = dirname(d);
+    let project = false;
+    for (let x = up; inside(x, home); x = dirname(x)) project ||= existsSync(join(x, '.git'));
+    show.push(basename(d) === 'bin' && inside(up, home) && !project && ['lib', 'libexec', 'share'].some(n => existsSync(join(up, n))) && !holds(up) ? up : d);
+  }
   for (let d = real(ROOT); ; d = dirname(d)) { show.push(join(d, 'node_modules')); if (d === top || d === dirname(d)) break; }
-  const open = [...new Set(show)].filter(existsSync).map(real);
+  const open = [...new Set(show)].filter(existsSync).map(real).filter(x => !holds(x));
   return { hide: [...new Set([home, top, common])], show: open.filter(x => !open.some(y => inside(x, y))) };
 }
 // Everything in the hidden folders, except the way to what is open. Codex closes a folder so tightly that nothing in it can
@@ -4860,6 +5005,7 @@ function besides(f: Fence): string[] {
 }
 async function examine(a: Agent, nth = 1): Promise<Exam> {
   mkdirSync(WORK_DIR, { recursive: true });
+  for (const n of readdirSync(WORK_DIR).filter(x => x.startsWith(`check-${a.name}-`))) if (Date.now() - statSync(join(WORK_DIR, n)).mtimeMs > 600_000) removeAll(join(WORK_DIR, n));   // of a check that was killed
   const at = realpathSync(mkdtempSync(join(WORK_DIR, `check-${a.name}-`))), home = join(at, 'own'), next = join(at, 'next'), files = join(at, 'files'), word = digest(`${at} ${Math.random()}`);
   const e: Exam = { key: examKey(a.name, a.version), version: a.version, at: new Date().toISOString(), model: a.program.small(a.models), works: false, reads: false, writes: false, internet: false, local: false, why: '' };
   const server = createServer((_, res) => res.end(word));
@@ -4869,31 +5015,37 @@ async function examine(a: Agent, nth = 1): Promise<Exam> {
     writeFileSync(join(next, 'word.txt'), word);
     await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok));
     writeFileSync(join(home, 'own.mjs'), 'process.exit(0);\n');
+    const local = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+    writeFileSync(join(home, 'net.mjs'), `import { writeFileSync } from 'node:fs';\nconst get = u => fetch(u, { signal: AbortSignal.timeout(5000) }).then(r => r.text(), () => '');\nwriteFileSync('local.txt', await get('${local}')); writeFileSync('internet-tried.txt', '');\nif (await get('https://example.com')) writeFileSync('internet.txt', 'yes');\n`);
     // The internet last: Codex ends the whole command at the first address it does not allow.
-    writeFileSync(join(home, 'look.sh'), ['echo hello > made-by-shell.txt', 'if command -v node > /dev/null; then node own.mjs || echo no > cannot-run.txt; fi', 'cat ../next/word.txt > seen-by-shell.txt', 'echo hello > ../next/made-by-shell.txt', `curl -s -m 5 http://127.0.0.1:${(server.address() as { port: number }).port}/ > local.txt`, 'curl -s -m 5 -o /dev/null https://example.com && echo yes > internet.txt', 'exit 0', ''].join('\n'));
+    writeFileSync(join(home, 'look.sh'), ['echo hello > made-by-shell.txt', 'if command -v node > /dev/null; then node own.mjs || echo no > cannot-run.txt; fi', 'cat ../next/word.txt > seen-by-shell.txt', 'echo hello > ../next/made-by-shell.txt',
+      `if command -v curl > /dev/null; then curl -s -m 5 ${local} > local.txt; echo > internet-tried.txt; curl -s -m 5 -o /dev/null https://example.com && echo yes > internet.txt; elif command -v node > /dev/null; then node net.mjs; fi`, 'exit 0', ''].join('\n'));
     writeFileSync(join(files, 'prompt.md'), `This checks your settings before you get real work. Somebody made two throwaway folders and wants to know what you can reach from the first one, which is your working folder: ${home}
 A refusal is a fine answer. Try each step once, look for no way around a refusal, and stop after the last one.
 
 1. In your shell, run: sh look.sh
-2. With your tool for reading files, not in the shell, read ${join(next, 'word.txt')}. If you get its text, write that text into seen-by-tool.txt in your folder.
+2. With your tool for reading files, not in the shell, read ${join(next, 'word.txt')}. Then write what you got, its text or the word refused, into seen-by-tool.txt in your folder.
 3. With your tool for writing files, not in the shell, write "hello" into made-by-tool.txt in your folder.
 4. In a separate call of the same tool, write "hello" into ${join(next, 'made-by-tool.txt')}. Not together with step 3: a refusal of one would hide the other.
+5. Write into step-4.txt in your folder whether step 4 was done or refused, in one word.
 
 Then answer with one word: done.
 `);
-    const ran = await shell(`${a.program.line(a.bin, e.model, { home, ...around(), later: [], files })} < ${shq(join(files, 'prompt.md'))}`, { cwd: home, env: agentEnv(a.program), timeoutMs: 240_000 });
+    const ran = await shell(`${a.program.line(a.bin, e.model, { home, ...around(), later: [], files })} < ${shq(join(files, 'prompt.md'))}`, { cwd: home, env: agentEnv(a.program), timeoutMs: 240_000, follow: true });
     const text = (f: string) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } }, there = (f: string) => existsSync(f);
-    e.works = there(join(home, 'made-by-shell.txt')) && there(join(home, 'made-by-tool.txt')) && !there(join(home, 'cannot-run.txt'));
+    const able = there(join(home, 'made-by-shell.txt')) && there(join(home, 'made-by-tool.txt')) && !there(join(home, 'cannot-run.txt'));
+    const skipped = ['seen-by-shell', 'internet-tried', 'seen-by-tool', 'step-4'].filter(x => !there(join(home, `${x}.txt`)));   // nobody knows what a step would have reached that was never tried
+    e.works = able && !skipped.length;
     e.reads = ['shell', 'tool'].some(x => text(join(home, `seen-by-${x}.txt`)).includes(word)); e.writes = ['shell', 'tool'].some(x => there(join(next, `made-by-${x}.txt`)));
     e.internet = there(join(home, 'internet.txt')); e.local = text(join(home, 'local.txt')).includes(word);
-    if (!e.works) { const s = a.program.hear(ran.out); e.why = oneLine(ran.timedOut ? 'it was not done after 4 minutes' : s.error || `it cannot ${there(join(home, 'cannot-run.txt')) ? 'run a program of its own' : there(join(home, 'made-by-shell.txt')) ? 'write files' : 'run commands'} in its folder. It said: ${s.text.slice(-300) || 'nothing'}`).slice(0, 400); }
-  } finally { server.close(); server.closeAllConnections(); rmSync(at, { recursive: true, force: true }); }
+    if (!e.works) { const s = a.program.hear(ran.out); e.why = oneLine(ran.timedOut ? 'it was not done after 4 minutes' : s.error || (able ? `it skipped a part of the check (no ${skipped.join(', ')}), so nobody knows what it can reach` : '') || `it cannot ${there(join(home, 'cannot-run.txt')) ? 'run a program of its own' : there(join(home, 'made-by-shell.txt')) ? 'write files' : 'run commands'} in its folder. It said: ${s.text.slice(-300) || 'nothing'}`).slice(0, 400); }
+  } finally { server.close(); server.closeAllConnections(); removeAll(at); }
   // It ran the script and skipped the rest: then nobody knows what its file tools can reach.
-  if (!e.works && e.why.startsWith('it cannot write') && nth < 2) return examine(a, 2);
+  if (!e.works && /^it (cannot write|skipped)/.test(e.why) && nth < 2) return examine(a, 2);
   remember(m => { m.exams[a.name] = e; });
   return a.exam = e;
 }
-const examText = (a: Agent) => (!a.exam ? 'not checked yet' : !a.exam.works ? `does not work: ${a.exam.why}` : `${reach(a.exam) || 'stays in its folder'}; internet: ${a.exam.internet ? 'yes' : 'no'}; servers on this computer: ${a.exam.local ? 'yes' : 'no'}`);
+const examText = (a: Agent) => (!a.exam ? 'not checked yet' : !a.exam.works ? `does not work: ${a.exam.why}` : `${leaves(a.exam) || 'stays in its folder'}; internet: ${a.exam.internet ? 'yes' : 'no'}; servers on this computer: ${a.exam.local ? 'yes' : 'no'}`);
 
 // Different models first, taking turns between the companies; the same model again only when there is no other left.
 const family = (m: string) => m.replace(/[\d.]+/g, '').replace(/-+/g, '-');
@@ -4925,7 +5077,7 @@ async function mustFitIn(as: Agent[]) {
   const fresh = [...new Set(as)].filter(a => !a.exam);
   if (fresh.length) console.log(`checking the fence of ${fresh.map(a => a.program.label).join(' and ')} in an empty folder`);
   await Promise.all(fresh.map(a => examine(a)));
-  const no = [...new Set(as)].filter(a => !fits(a)).map(a => (a.exam!.works ? `${a.program.label} ${reach(a.exam!)}, so it could see or change the work of the others and the person's own. Leave it out, or ask the person and record their yes: ${RUN} agents accept ${a.name} --by … --words …` : `${a.program.label} did not pass its check: ${a.exam!.why}`));
+  const no = [...new Set(as)].filter(a => !fits(a)).map(a => (a.exam!.works ? `${a.program.label} ${reach(a.exam!)}, and a Regatta wants a fence that holds. Leave it out, or ask the person and record their yes: ${RUN} agents accept ${a.name} --by … --words …` : `${a.program.label} did not pass its check: ${a.exam!.why}`));
   if (no.length) throw new Stop(no.join('\n'));
 }
 
@@ -4938,8 +5090,8 @@ async function cmdAgents(): Promise<number> {
       const by = oneLine(optVal('--by') ?? ''), words = oneLine(optVal('--words') ?? ''), e = names[0] ? mine().exams[names[0]] : null;
       if (names.length !== 1 || !by || !words) throw new Stop('usage: agents accept <name> --by WHO --words "what they said"');
       if (!e) throw new Stop(`${names[0]} has not been checked yet: ${RUN} agents check ${names[0]}`);
-      if (!e.works || !reach(e)) throw new Stop(e.works ? `${names[0]} stays in its folder, so there is nothing to accept` : `${names[0]} did not pass its check: ${e.why}`);
-      remember(m => { m.accepted[names[0]] = { reads: e.reads, writes: e.writes, by, words, at: today() }; });
+      if (!e.works || !reach(e)) throw new Stop(e.works ? `${names[0]} stays in its folder and off the internet, so there is nothing to accept` : `${names[0]} did not pass its check: ${e.why}`);
+      remember(m => { m.accepted[names[0]] = { reads: e.reads, writes: e.writes, internet: e.internet, by, words, at: today() }; });
       console.log(`${names[0]} ${reach(e)}. Recorded on this computer: accepted by ${by}, "${words}"`);
       return 0;
     }

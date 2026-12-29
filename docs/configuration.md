@@ -37,7 +37,7 @@
 | `regatta.timeout_s`, `regatta.ideas_timeout_s` | `1800`, `1200` | The time of one candidate, and of one agent that looks for ideas |
 | `regatta.agents` | `[]` | The coding agents that may get the code of this project, such as `["claude", "codex"]`. Empty means those botsman is set up for. |
 | `regatta.programs` | `{}` | Other coding agents (below) |
-| `regatta.agents_read` | `[]` | Folders outside the project that these agents may read, such as a package cache in an unusual place |
+| `regatta.agents_read` | `[]` | Folders outside the project that these agents may read, such as a package cache in an unusual place. A folder that contains the project is refused |
 | `regatta.resources` | `null` | What the checks share besides files (below). A Regatta does not start until this is set; `[]` says nothing is shared. |
 | `regatta.setup` | empty | Run in every new worktree, for example `npm ci`. Without it, Node finds the packages of the checkout around the worktree. |
 | `regatta.checks`, `regatta.check_timeout_s` | `{}`, `600` | Checks every candidate has to pass, name → command (`"lint": "npm run lint"`), and the limit for one command. A plan can add checks and cannot replace one of these. |
@@ -108,7 +108,7 @@ The script refuses a resource that would be the same for everyone. It cannot kno
 
 Who has which ports, slots and exclusive resources is noted in `/tmp/botsman-<user id>/`, so it holds for all your checkouts on this machine, and not for another user, another machine or a container with a `/tmp` of its own. An agent that runs in a sandbox has to be allowed to write there.
 
-Commands get a clean environment: `PATH`, `HOME`, the user, the language and the terminal from your shell, then `regatta.env`, the resources, and a `TMPDIR` and `XDG_CACHE_HOME` of their own. Everything else in your shell stays out, also a `DATABASE_URL` that points at production. Name what the checks need in `pass_env`; its values are blanked in the logs. `HOME` is shared, so tools still find files such as `~/.npmrc`; set `HOME` in `regatta.env` to change that.
+Commands get a clean environment: `PATH`, `HOME`, the user, the language and the terminal from your shell, then `regatta.env`, the resources, and a `TMPDIR` and `XDG_CACHE_HOME` of their own. Everything else in your shell stays out, also a `DATABASE_URL` that points at production. Name what the checks need in `pass_env`; its values are blanked in the logs. `HOME` is shared, so tools still find files such as `~/.npmrc`; set `HOME` in `regatta.env` to change that. An agent the script starts keeps your `HOME`, because its sign-in is there.
 
 All checks run one at a time, in the same slot, with nothing else of the run alive, so every candidate is measured under the same conditions. A check that runs out of time is stopped with everything it started.
 
@@ -147,9 +147,9 @@ These two come from the documentation of the programs, and we have not run them.
 | `version` | Arguments that print the version. Default `--version` |
 | `env`, `pass_env` | Fixed variables, and names of variables it may read from your shell, such as the name of its key. Everything else stays out |
 
-**The check.** Before its first run on your computer, and after each update, a program gets a small task in an empty folder: write in it, run a program in it, read and write next to it, reach the internet and a server on this computer. One that cannot work does not take part. One that leaves its folder takes part only after `botsman agents accept`, with your words. The result and the last line-up are in `.botsman/work/agents.json`, on your computer only.
+**The check.** Before its first run on your computer, and after each update, a program gets a small task in an empty folder: write in it, run a program in it, read and write next to it, reach the internet and a server on this computer. One that cannot work does not take part. One that skips a step is asked once more, and does not take part when it skips it again. One that leaves its folder or reaches the internet takes part only after `botsman agents accept`, with your words. The result and the last line-up are in `.botsman/work/agents.json`, on your computer only.
 
-**Its folder.** Each agent works in a small repository of its own under `.botsman/work/`, without the other candidates, your git folder or files git does not know. Claude Code and Codex get settings that close your home folder, except for language tools and package caches, and the internet. So `setup` has to install what the project needs, or its packages lie in `node_modules` of the checkout, which agents may read.
+**Its folder.** Each agent works in a small repository of its own under `.botsman/work/`, without the other candidates, your git folder, your git settings or files git does not know. Files that a git filter changes, such as those in Git LFS, are there the way git stores them, and a submodule is an empty folder: a task that needs their content is one for the agents of your session. Claude Code and Codex get settings that close your home folder, except for language tools and package caches, and the internet. So `setup` has to install what the project needs, or its packages lie in `node_modules` of the checkout, which agents may read. The folders on your `PATH` are open too, with the `lib` next to a `bin`; of a project of yours on the `PATH`, only that folder.
 
 ## The Linear mirror
 

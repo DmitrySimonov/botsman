@@ -29,7 +29,7 @@ Below, `botsman` stands for `node tools/botsman/botsman.mts`. `botsman regatta s
 
 1. Show the person what is there and the proposal, in one or two sentences: which programs and models, how many, and that each costs about one build on their own subscription or key. Different companies come first, because they make different mistakes. Four are enough: two of each. Ask whether that line-up is right. The last one is remembered on this computer: `--with last`.
 2. A program gets the code of the project, so its company does too. Only the agents in config `regatta.agents` may take part; while the list is empty, these are the ones botsman is set up for. Add a name only on the person's yes, and commit it.
-3. Before its first run, and after each update of it, a program is checked in an empty folder: does it read or change what lies next to it, does it reach the internet. One that leaves its folder does not take part. If the person wants it all the same, say what it can reach and record their words: `botsman agents accept <NAME> --by "<name>" --words "<what they said>"`.
+3. Before its first run, and after each update of it, a program is checked in an empty folder: does it read or change what lies next to it, does it reach the internet. One that leaves its folder or reaches the internet does not take part. If the person wants it all the same, say what it can reach and record their words: `botsman agents accept <NAME> --by "<name>" --words "<what they said>"`.
 4. Something under "Needs you" is for the person: they sign in or update in their own terminal. Do not do it for them.
 5. Other programs are one record each in config `regatta.programs` ([examples](https://github.com/dmitrySimonov/botsman/blob/main/docs/configuration.md#other-coding-agents)).
 
@@ -40,7 +40,7 @@ When there is only the host you run in, a Regatta still works, with agents of th
 Skip this when the way is clear from the task, the decisions or the code. Otherwise:
 
 1. **The problem, without a solution.** The task and its brief go to everyone. When they are not enough, write a page and pass it with `--problem FILE`: what goes wrong, with numbers; what the solution must keep; what is allowed, such as a new table or a new package; how one would notice that it is wrong. Take out every hint at a solution, also your own. Show it to the person.
-2. `botsman regatta ideas <TASK> --with <line-up> [--problem FILE]`. It runs in one command until everyone is done, about twenty minutes (config `regatta.ideas_timeout_s`), so start it in the background if your host can. Each agent has a copy of the project of its own. When it was cut off, run `regatta ideas <TASK>` again: it goes on with those that are left. Without agents the script can start, give the same problem to fresh agents of this session, one folder each.
+2. `botsman regatta ideas <TASK> --with <line-up> [--problem FILE]`. It runs in one command until everyone is done, about twenty minutes (config `regatta.ideas_timeout_s`), so start it in the background if your host can. Each agent has a copy of the project of its own. When it was cut off, run `regatta ideas <TASK>` again: it goes on with those that are left; `regatta cancel <TASK>` ends the round instead. Without agents the script can start, give the same problem to fresh agents of this session, one folder each.
 3. **Read `ideas.md` and put it in order.** Ideas that work the same way are one idea, even with other names. Look at what decides between the rest and check it yourself, with a small measurement in the copy named there: the numbers in the file are the agents' own. When an experiment was slow or wrong, look for the reason before you drop the idea; it is often one line and not the way.
 4. **Show at most three**, in plain words: how each works, what it costs, what could go wrong, and which one you would take. The person chooses one, several, or none.
 5. **Then the plan.** One idea: the usual plan and `/botsman build`. Two or three: a Regatta in which each candidate gets one of them as `--focus`. Write the checks an idea asked for into the plan. Nothing of the code of an experiment is taken over.
@@ -134,6 +134,7 @@ Then go on in [build.md](build.md) at **Review**, with these steps first:
 ## Limits to say out loud
 
 - The fence of an agent is the one of its own program. botsman sets it up and tries it out in an empty folder; it does not build one. It keeps mistakes in, not an attack.
+- An agent the script starts sees no submodules, and files in Git LFS only as pointers. When the task needs them, use agents of this session.
 - An agent of this session has no fence of its own: it is told to stay in its worktree and not to push, and the permissions on this machine enforce it. The script refuses its test commands after the deadline or a cancel; whether the agent itself can be stopped depends on the host.
 - For an agent of this session the files of the hidden checks are within reach, and only its role tells it not to look. Agents the script starts cannot open them.
 - Everything runs on the subscriptions and keys of the person. The use is known only when a program reports it. Otherwise the report says so.
