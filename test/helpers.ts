@@ -12,10 +12,15 @@ export const ENV = { ...process.env, BOTSMAN_NO_GH: '1', BOTSMAN_AGENTS_PATH: '/
 delete (ENV as any).LINEAR_API_KEY;
 delete (ENV as any).GITHUB_ACTIONS;
 
+// Folders of the tests, gone when the test file is done.
+const made: string[] = [];
+export const temp = (name: string) => { const d = mkdtempSync(join(tmpdir(), `botsman-${name}-`)); made.push(d); return d; };
+process.on('exit', () => { for (const d of made) try { rmSync(d, { recursive: true, force: true }); } catch { /* the system clears it */ } });
+
 export interface Result { code: number; out: string; err: string }
 
 export class Project {
-  dir = mkdtempSync(join(tmpdir(), 'botsman-test-'));
+  dir = temp('test');
   constructor(initArgs: string[] = []) {
     this.git('init', '-q', '-b', 'main');
     const r = this.source('init', ...initArgs);
@@ -38,7 +43,7 @@ export class Project {
   /** The same project in another folder, with its worktrees. */
   copy(): Project {
     const q: Project = Object.create(Project.prototype);
-    q.dir = mkdtempSync(join(tmpdir(), 'botsman-test-'));
+    q.dir = temp('test');
     cpSync(this.dir, q.dir, { recursive: true, verbatimSymlinks: true });
     const links = join(q.dir, '.git', 'worktrees');   // git keeps absolute paths between a repository and its worktrees
     const move = (f: string) => { const t = readFileSync(f, 'utf8').split(basename(this.dir)).join(basename(q.dir)); writeFileSync(f, t); return t.trim(); };

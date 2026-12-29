@@ -1,9 +1,8 @@
 // Stand-ins for coding agents: small programs called "claude" and "codex" that answer like the real ones. No test starts a
 // real agent: BOTSMAN_AGENTS_PATH makes the script look in one folder only.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ENV } from './helpers.ts';
+import { ENV, temp } from './helpers.ts';
 
 /** What a program does. `work` is one entry per start with a real task, by model; the last one repeats. */
 export interface Brain {
@@ -48,7 +47,7 @@ setTimeout(() => end(act.say ?? 'finished', act.error), act.sleep ?? 0);
 `;
 
 export class Agents {
-  dir = mkdtempSync(join(tmpdir(), 'botsman-agents-'));
+  dir = temp('agents');
   constructor(brains: Record<string, Brain>) {
     (ENV as any).BOTSMAN_AGENTS_PATH = this.dir;
     writeFileSync(join(this.dir, 'package.json'), '{"type":"module"}');

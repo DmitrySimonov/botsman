@@ -3,12 +3,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { ENV, Project } from './helpers.ts';
+import { ENV, Project, temp } from './helpers.ts';
 import { Agents, type Act } from './agents-helpers.ts';
-import { race, manifest, edit, inTree, good, ok, no, RUN1 } from './regatta-helpers.ts';
+import { race, manifest, inTree, good, ok, no, RUN1 } from './regatta-helpers.ts';
 
 const env = ENV as any;
 const both = (config?: (c: any) => void) => race({ config: c => { c.regatta.agents = ['claude', 'codex']; config?.(c); } });
@@ -25,7 +24,7 @@ const server = (note: string) => `node -e "const c=require('child_process').spaw
 const settingsOf = (args: string[]) => JSON.parse(readFileSync(args[args.indexOf('--settings') + 1], 'utf8')).sandbox.filesystem;
 
 test('all that an agent leaves is taken over, and nothing in it runs or leads out of its copy', () => {
-  const out = mkdtempSync(join(tmpdir(), 'botsman-out-')), secret = join(out, 'secret.json'), pwned = join(out, 'pwned');
+  const out = temp('out'), secret = join(out, 'secret.json'), pwned = join(out, 'pwned');
   writeFileSync(secret, '{"approach":"the secret of the person"}');
   const a = new Agents({
     claude: { work: { opus: [{ files: { ...good(), 'notes.local': 'mine\n', 'lib/inner/a.txt': 'inner\n', 'closed/f.txt': 'closed\n' }, run: `cd lib/inner && git init -q && git add . && git commit -qm inner && git config core.fsmonitor "touch ${pwned}; false" && cd ../.. && git config core.fsmonitor "touch ${pwned}; false" && chmod 500 closed && ln -s ${secret} REGATTA-REPORT.json` }] } },
@@ -50,7 +49,7 @@ test('all that an agent leaves is taken over, and nothing in it runs or leads ou
 });
 
 test('a server that an agent forgot ends with it, also at its deadline and when the script was killed', async () => {
-  const notes = mkdtempSync(join(tmpdir(), 'botsman-notes-')), note = (n: string) => join(notes, n), pid = (n: string) => Number(readFileSync(note(n), 'utf8'));
+  const notes = temp('notes'), note = (n: string) => join(notes, n), pid = (n: string) => Number(readFileSync(note(n), 'utf8'));
   const a = new Agents({ claude: { work: { opus: [{ files: good(), run: server(note('end')) }] } }, codex: { work: { 'big-2-astra': [{ run: server(note('late')), sleep: 60_000 }] } } });
   const p = both(c => { c.regatta.timeout_s = 5; });
   ok(p, 'ORD-01', '--with', 'claude:opus,codex:big-2-astra'); ok(p, 'run', 'ORD-01');
@@ -76,7 +75,7 @@ test('a server that an agent forgot ends with it, also at its deadline and when 
 });
 
 test('a fence closes the others, now and later, and opens tools but no project', () => {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), 'botsman-home-'))), kept = { HOME: env.HOME, PATH: env.PATH };
+  const home = realpathSync(temp('home')), kept = { HOME: env.HOME, PATH: env.PATH };
   for (const d of ['code/tool/.git', 'code/tool/bin', 'code/tool/lib', 'kit/bin', 'kit/lib', '.config/git']) mkdirSync(join(home, d), { recursive: true });
   for (const f of ['.gitconfig', '.config/git/credentials', '.config/git/ignore']) writeFileSync(join(home, f), '');
   try {
@@ -107,6 +106,14 @@ test('a key that an agent was given does not end up in what the run keeps', () =
     assert.match(out, /refused/);
     for (const text of [out, p.read(`${RUN1}/candidates/c01.json`), p.read(`${RUN1}/agents/c01/report.json`), p.read(`${RUN1}/manifest.json`), p.read(`${RUN1}/logs/c02-agent-1.log`)]) assert.equal(text.includes('lab-key-0123456789'), false);
   } finally { delete env.LAB_KEY; }
+});
+
+test('an agent that stops on purpose is quoted with its reason', () => {
+  new Agents({ claude: { work: { opus: [{ files: good() }] } }, codex: { work: { 'big-2-astra': [{ report: { approach: 'I stopped: the rule for orders does not fit counters.' }, say: 'See the report.' }] } } });
+  const p = both();
+  ok(p, 'ORD-01', '--with', 'claude:opus,codex:big-2-astra');
+  assert.match(ok(p, 'run', 'ORD-01'), /C02 codex:big-2-astra: its agent ended without changing a file\. It said: I stopped: the rule for orders does not fit counters\./);
+  assert.equal(manifest(p).candidates[1].status, 'failed');
 });
 
 test('a fence with a way to the internet needs a yes, and a check that was not done to the end proves nothing', () => {

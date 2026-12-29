@@ -4389,7 +4389,7 @@ async function regattaCancel(t: Task, r: Run): Promise<number> {
   for (const c of r.candidates) if (!settled(c) || c.status === 'evaluating') { c.status = 'cancelled'; c.settled_at = new Date().toISOString(); }
   r.status = 'cancelled'; r.adoption = null;
   saveRun(r); await settle(t, r);
-  for (const c of r.candidates) if (c.agent && c.attempts) sweep(copyOf(r, c), c.started_at);
+  for (const c of r.candidates) if (c.agent && c.attempts) { sweep(copyOf(r, c), c.started_at); removeAll(tmpOf(r, c.id)); }
   console.log(`${r.run} is cancelled. Worktrees, branches and results are kept: ${RUN} regatta clean ${t.id} lists them.`);
   if (running.length) console.log(`⚠ This script cannot stop agents. Stop those of ${running.map(label).join(', ')} in your host, if it can; their test commands are refused from now on.`);
   return 0;
@@ -4608,9 +4608,10 @@ async function regattaRun(t: Task, r: Run): Promise<number> {
       if (settled(c)) { say(c, `${c.status}${sha ? `; what it left is on ${c.branch}` : ''}`); return; }
       if (!sha && !lost && last.error && c.attempts < MAX_ATTEMPTS && !overdue(c)) { say(c, `ended with an error and left nothing: ${oneLine(last.error).slice(0, 300)}`); continue; }
       const file = join(deskOf(r, c), 'report.json'), model = last.model ? ['--model', `${c.agent}, ${last.model}`] : [], used = uses.length ? ['--usage', uses.join('; then ')] : [], trouble = last.error ? ['--trouble', oneLine(redact(r, last.error)).slice(0, 300)] : [];
-      put(file, JSON.stringify(reportOf(file, last), null, 2) + '\n');
+      const told = reportOf(file, last);
+      put(file, JSON.stringify(told, null, 2) + '\n');
       const done = sha ? await step('submit', t.id, ref(r, c), '--commit', sha, '--report', file, ...model, ...used, ...trouble)
-        : await step('submit', t.id, ref(r, c), ...(lost ? ['--failed', lost] : overdue(c) ? ['--timed-out'] : ['--failed', last.error ? `its agent ended with an error: ${oneLine(redact(r, last.error)).slice(0, 300)}` : `its agent ended without changing a file. It said: ${oneLine(last.text).slice(-300) || 'nothing'}`]), ...model, ...used, ...trouble);
+        : await step('submit', t.id, ref(r, c), ...(lost ? ['--failed', lost] : overdue(c) ? ['--timed-out'] : ['--failed', last.error ? `its agent ended with an error: ${oneLine(redact(r, last.error)).slice(0, 300)}` : `its agent ended without changing a file. It said: ${oneLine(told.approach).slice(0, 500) || 'nothing'}`]), ...model, ...used, ...trouble);
       if (done.code !== 0) throw new Stop(`the result of ${label(c)} could not be taken:\n${tail(done.out)}`);
       c = again(id);
       say(c, `${sha ? `done${stopped ? ' (its time was over)' : ''}, ${short(c.commit)}` : c.reasons.at(-1) ?? c.status}${last.usage ? `. ${last.usage}` : ''}`);
@@ -4632,7 +4633,7 @@ async function regattaRun(t: Task, r: Run): Promise<number> {
 }
 // What an agent wrote about its work, or its last words when the file is missing or cannot be read. Only what has the right
 // shape is taken: a slip in a report must not cost the work.
-function reportOf(file: string, said: Said): object {
+function reportOf(file: string, said: Said): { approach: string; tests: string[]; concerns: string[]; rulings: object[] } {
   let x: any = null;
   try { x = JSON.parse(readFileSync(file, 'utf8')); } catch { /* none, or not JSON */ }
   const texts = (v: unknown) => (Array.isArray(v) ? v.filter(y => typeof y === 'string' && y.trim()) : []);
@@ -4777,7 +4778,7 @@ async function ideasStep(t: Task, r: Run, what: string): Promise<number> {
 }
 // What a round that was cut off left running.
 async function endRound(r: Run) {
-  for (const c of r.candidates) if (c.attempts && r.status !== 'done') { stillAtWork(r, c); sweep(copyOf(r, c), c.started_at); }
+  for (const c of r.candidates) if (c.attempts && r.status !== 'done') { stillAtWork(r, c); sweep(copyOf(r, c), c.started_at); removeAll(tmpOf(r, c.id)); }
   for (const c of r.candidates.filter(x => x.raised)) { stillAtWork(r, c); const l = laneOf(r, c); try { await lower(r, l); } finally { closeLane(l); } c.raised = false; giveBack(r, c.id); }
   saveRun(r);
 }
