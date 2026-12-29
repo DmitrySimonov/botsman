@@ -6,11 +6,11 @@
 // Everything project-specific comes from .botsman/config.json.
 // No dependencies: runs with `node <path>/botsman.mts <command>` on Node 22.18+.
 
-import { readFileSync, writeFileSync, readdirSync, existsSync, statSync, lstatSync, readlinkSync, mkdirSync, mkdtempSync, renameSync, rmSync, rmdirSync, cpSync, utimesSync } from 'node:fs';
-import { join, basename, relative, resolve, dirname, sep, posix } from 'node:path';
+import { readFileSync, writeFileSync, readdirSync, existsSync, statSync, lstatSync, readlinkSync, realpathSync, accessSync, constants, mkdirSync, mkdtempSync, renameSync, rmSync, rmdirSync, cpSync, utimesSync } from 'node:fs';
+import { join, basename, relative, resolve, dirname, isAbsolute, delimiter, sep, posix } from 'node:path';
 import { tmpdir, userInfo } from 'node:os';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
@@ -20,7 +20,7 @@ const [cmd, ...argv] = process.argv.slice(2);
 const DASHES = cmd === 'regatta' ? argv.indexOf('--') : -1;
 const args = DASHES < 0 ? argv : argv.slice(0, DASHES);
 const PASSTHROUGH = DASHES < 0 ? [] : argv.slice(DASHES + 1);
-const VALUE_FLAGS = /^--(since|for|add|ruling|promote|to|staging|name|base|kind|area|size|touches|blocked-by|port|agent|prefix|depends-on|groups|modules|by|words|candidates|focus|commit|report|file|model|usage|failed)$/;
+const VALUE_FLAGS = /^--(since|for|add|ruling|promote|to|staging|name|base|kind|area|size|touches|blocked-by|port|agent|prefix|depends-on|groups|modules|by|words|candidates|focus|commit|report|file|model|usage|failed|with|pick|trouble)$/;
 const positional = args.filter((a, i) => !a.startsWith('-') && !(i > 0 && VALUE_FLAGS.test(args[i - 1])));
 const optVal = (flag: string) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
 // The version of the file formats and of the --json output. A project's config names the one it was written for.
@@ -135,6 +135,9 @@ const DEFAULT_CONFIG = {
     env: {} as Record<string, string>,        // fixed variables for the checks
     pass_env: [] as string[],                 // names of variables the checks may read from your shell; nothing else gets through
     port_base: 41000,
+    agents: [] as string[],                   // who may get the project's code when the script starts the agents; empty: the ones botsman is set up for
+    programs: {} as Record<string, OwnProgram>,   // more agents, described by how to start them
+    agents_read: [] as string[],              // more files and folders these agents may read, besides their own copy, installed packages and the usual tools
   },
   github: { issues: false, label: 'botsman', epic_prefix: 'epic:', state_prefix: 'state:' },   // the GitHub Issues mirror
   session_start: { enabled: true, github: false },
@@ -2948,12 +2951,12 @@ for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
 // own checkout around it.
 // No housekeeping on the side either: "gc" also forgets worktrees of other work whose folder is away.
 const QUIET = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false'];
-function gitTry(a: string[], cwd = ROOT): { ok: boolean; out: string; err: string } {
-  const r = spawnSync('git', [...QUIET, ...a], { cwd, env: cwd === ROOT ? GIT_ENV : { ...GIT_ENV, GIT_CEILING_DIRECTORIES: dirname(cwd) }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+function gitTry(a: string[], cwd = ROOT, env: NodeJS.ProcessEnv = {}): { ok: boolean; out: string; err: string } {
+  const r = spawnSync('git', [...QUIET, ...a], { cwd, env: { ...GIT_ENV, ...(cwd === ROOT ? {} : { GIT_CEILING_DIRECTORIES: dirname(cwd) }), ...env }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
   return { ok: r.status === 0, out: r.stdout ?? '', err: (r.stderr ?? '').trim() || r.error?.message || '' };
 }
-function gitDo(a: string[], cwd = ROOT): string {
-  const r = gitTry(a, cwd);
+function gitDo(a: string[], cwd = ROOT, env: NodeJS.ProcessEnv = {}): string {
+  const r = gitTry(a, cwd, env);
   if (!r.ok) throw new Stop(`git ${a.slice(0, 2).join(' ')} failed: ${r.err || 'no message'}`);
   return r.out;
 }
@@ -2991,7 +2994,7 @@ interface Cand {
   id: string; slot: number; branch: string; focus: string | null; status: CandStatus; attempts: number; turn: number; started_at: string | null; deadline: string | null;
   commit: string | null; settled_at: string | null; model: string | null; usage: string | null; reasons: string[]; notes: string[]; files: string[];
   rulings: { text: string; architectural: boolean }[]; late: number; raised: boolean;
-  checks: Result[] | null; samples: number[] | null; judged: Record<string, { pass: boolean; why: string }>; findings: { severity: string; where: string; what: string }[]; summary: string;
+  checks: Result[] | null; samples: number[] | null; agent: string | null; trouble: string; judged: Record<string, { pass: boolean; why: string }>; findings: { severity: string; where: string; what: string }[]; summary: string;
 }
 interface Settings { parallel: number; timeout_s: number; setup: string; check_timeout_s: number; samples: number; protected: string[]; resources: Resource[]; env: Record<string, string>; pass_env: string[]; port_base: number; slot_base: number; tag: string }
 // Written before each step of `adopt`, so a run that was cut off can be picked up where it stopped.
@@ -3041,6 +3044,8 @@ function candidateTrees(): string[] {
   return readdirSync(WORK_DIR).flatMap(id => runNames(id).flatMap(n => { const d = join(runsDir(id), n, 'worktrees'); return existsSync(d) ? readdirSync(d).filter(x => /^c\d+$/.test(x)).map(x => join(d, x)) : []; }));
 }
 
+// How often a taken lock is looked at again, 20 times a second. The commands that `regatta run` calls wait for each other.
+const PATIENCE = process.env.BOTSMAN_PATIENT ? 20 * 3600 : 100;
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === 'EPERM'; } };
 const lockHolder = (f: string) => { try { return Number(readFileSync(f, 'utf8')) || 0; } catch { return 0; } };
 // The lock names its process, so the lock of a process that died does not block the next one.
@@ -3056,7 +3061,7 @@ function takeLock(f: string, busy: (pid: number) => string): () => void {
       if (lockHolder(mine) === pid) rmSync(mine, { force: true }); else if (!existsSync(f)) renameSync(mine, f);
       continue;
     }
-    if (i > 100) throw new Stop(busy(pid));
+    if (i > PATIENCE) throw new Stop(busy(pid));
     sleep(50);
   }
   return () => rmSync(f, { force: true });
@@ -3190,7 +3195,7 @@ function shell(line: string, o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs
       if (c.pid) groups.delete(c.pid);
       resolve({ code: timedOut ? null : code, ms: Date.now() - t0, timedOut, out, stdout });
     };
-    c.stdout?.setEncoding('utf8').on('data', (x: string) => { out = (out + x).slice(-4e6); stdout = (stdout + x).slice(-65536); });
+    c.stdout?.setEncoding('utf8').on('data', (x: string) => { out = (out + x).slice(-4e6); stdout = (stdout + x).slice(-4e6); });
     c.stderr?.setEncoding('utf8').on('data', (x: string) => { out = (out + x).slice(-4e6); });
     c.stdio[3]?.on('error', () => { /* the command ended first */ });
     c.on('error', e => { out += e.message; finish(); });
@@ -3329,9 +3334,14 @@ const planFileOf = (t: Task) => rel(planPath(t)).split(sep).join('/');
 async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   const R = CFG.regatta, no: string[] = [], notes: string[] = [];
   if (!R.enabled) throw new Stop('regatta is off in .botsman/config.json (regatta.enabled)');
-  const n = Number(optVal('--candidates') ?? R.candidates);
+  // Agents the script starts itself, one candidate each. Without --with, the session that called this starts them.
+  const wanted = args.includes('--with') ? (optVal('--with') === 'last' ? mine().last.join(',') : optVal('--with') ?? '') : null;
+  let crew: Crew[] = [];
+  if (wanted !== null) try { crew = await lineup(wanted); } catch (e) { if (!(e instanceof Stop)) throw e; no.push(...e.message.split('\n')); }
+  const n = crew.length || Number(optVal('--candidates') ?? R.candidates);
+  if (crew.length && optVal('--candidates') && Number(optVal('--candidates')) !== n) no.push(`--with names ${n} agents and --candidates says ${optVal('--candidates')}: leave --candidates out`);
   if (n > MOST) no.push(`at most ${MOST} candidates fit in one run`);
-  if (!Number.isInteger(n) || n < 2 || n > R.max_candidates) no.push(`--candidates must be a number from 2 to ${R.max_candidates} (config regatta.max_candidates)`);
+  if (!Number.isInteger(n) || n < 2 || n > R.max_candidates) no.push(`${crew.length ? '--with must name' : '--candidates must be a number'} from 2 to ${R.max_candidates}${crew.length ? ' agents' : ''} (config regatta.max_candidates)`);
   for (const [k, v] of Object.entries({ parallel: R.parallel, timeout_s: R.timeout_s, check_timeout_s: R.check_timeout_s, samples: R.samples, port_base: R.port_base })) if (!Number.isInteger(v) || v < 1 || v > 2e6) no.push(`config regatta.${k} must be a whole number from 1 to 2000000`);   // a longer time does not fit a timer
   const focus = args.flatMap((a, i) => (a === '--focus' ? [args[i + 1] ?? ''] : []));
   if (focus.length > n) no.push(`${focus.length} --focus for ${n} candidates`);
@@ -3362,6 +3372,7 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   if (!R.protected.length) notes.push('config regatta.protected is empty: a candidate that loosens a lint, type or test setting is only pointed out to the evaluator, not refused');
   for (const m of new Set(notes)) if (!no.includes(m)) console.log(`⚠ ${m}`);
   if (no.length) { for (const m of new Set(no)) console.log(`✖ ${m}`); console.log(`\nregatta ${t.id}: not started`); return 1; }
+  await mustFitIn(crew.map(x => x.agent));
   if (old) {
     if (old.status === 'pending') { old.status = 'cancelled'; for (const c of old.candidates) c.status = 'cancelled'; saveRun(old); console.log(`${old.run} never got to a candidate: it is cancelled, and this run replaces it`); }
     await settle(t, old);
@@ -3379,7 +3390,7 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
     baseline_checks: null, baseline_samples: null, adoption: null, alerts: [], started: false, raised: false, logged: [],
     candidates: Array.from({ length: n }, (_, i) => {
       const id = `c${String(i + 1).padStart(2, '0')}`;
-      return { id, slot: i + 1, branch: `regatta/${t.id}/${name}/${id}`, focus: focus[i]?.trim() || null, status: 'pending', attempts: 0, turn: 0, started_at: null, deadline: null, commit: null, settled_at: null, model: null, usage: null, reasons: [], notes: [], files: [], rulings: [], late: 0, raised: false, checks: null, samples: null, judged: {}, findings: [], summary: '' } as Cand;
+      return { id, slot: i + 1, branch: `regatta/${t.id}/${name}/${id}`, focus: focus[i]?.trim() || null, status: 'pending', attempts: 0, turn: 0, started_at: null, deadline: null, commit: null, settled_at: null, model: null, usage: null, reasons: [], notes: [], files: [], rulings: [], late: 0, raised: false, checks: null, samples: null, agent: crew[i] ? agentText(crew[i]) : null, trouble: '', judged: {}, findings: [], summary: '' } as Cand;
     }),
   };
   // The same brief and plan for everyone, frozen now. Entries about earlier runs would tell a candidate what others tried.
@@ -3387,6 +3398,7 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   put(join(runDir(r), 'brief.md'), quiet(briefTask(ctx, t)));
   put(join(runDir(r), 'plan.md'), quiet(readFileSync(planPath(t), 'utf8')));
   saveRun(r);
+  if (crew.length) remember(m => { m.last = crew.map(agentText); });
   return continueStart(t, r);
 }
 
@@ -3437,12 +3449,13 @@ async function placeCandidate(t: Task, r: Run, c: Cand) {
     rmSync(ready, { force: true });
     addTree(dir, shaOf(`refs/heads/${c.branch}`) ? [dir, c.branch] : ['-b', c.branch, dir, c.commit ?? r.baseline]);
   }
+  if (c.agent && !(existsSync(copyOf(r, c)) && existsSync(ready))) { rmSync(ready, { force: true }); makeCopy(r, c); }
   if (!existsSync(ready)) {
     const l = laneOf(r, c);
     try { await setUp(r, l); } finally { closeLane(l); }
     put(ready, '');
   }
-  put(join(runDir(r), 'candidates', `${c.id}.md`), candidateCard(t, r, c));
+  put(join(runDir(r), 'candidates', `${c.id}.md`), c.agent ? workOrder(t, r, c) : candidateCard(t, r, c));
 }
 
 function candidateCard(t: Task, r: Run, c: Cand): string {
@@ -3454,13 +3467,18 @@ function candidateCard(t: Task, r: Run, c: Cand): string {
   o.push(`- Plan: \`${join(runDir(r), 'plan.md')}\``);
   o.push(`- Time: ${r.settings.timeout_s} s from the moment you are started. Only what is committed by then counts.`);
   o.push(`- Run tests, builds and servers like this, never directly. It gives you your own database, port, cache and temp folder:`, '', '  ```bash', `  node ${shq(SCRIPT)} regatta exec ${t.id} ${ref(r, c)} -- <command>`, '  ```', '');
+  return [...o, ...terms(r, c)].join('\n');
+}
+// The same terms for every candidate, whoever starts it.
+function terms(r: Run, c: Cand): string[] {
+  const o: string[] = [];
   o.push('## Direction', '', c.focus ?? 'None given. Choose the approach you think is best within what is open.', '');
   o.push('## Open: yours to decide', '', ...r.open.map(x => `- ${x}`), '');
   if (r.fixed.length) o.push('## Fixed: not yours to change', '', ...r.fixed.map(x => `- ${x}`), '');
   o.push('## You are checked by', '', ...r.checks.map(x => `- \`${x.run}\`${x.acs.length ? ` (${x.acs.map(n => 'AC' + n).join(', ')})` : ''}`), ...r.judge.map(j => `- the evaluator: ${j.acs.map(n => 'AC' + n).join(', ')} · ${j.what}`));
   if (r.metric) o.push(`- measured: ${r.metric.name} (${r.metric.unit}, ${r.metric.better} is better), \`${r.metric.run}\``);
   o.push('', '## Files you must not change', '', 'Changing one of these ends your candidate, whatever the reason.', '', ...protectedPaths(r).map(x => `- \`${x}\``), `- a test or a test helper that exists already${namedTests(r).length ? `, except ${namedTests(r).map(x => `\`${x}\``).join(', ')}, which the plan names` : ''}. New ones are fine`, '- an existing entry of `scripts` in a `package.json`, or a new one that runs before, after or at install (`pre…`, `post…`, `prepare`), also in a package you add', '');
-  return o.join('\n');
+  return o;
 }
 
 // What decides the comparison, and what belongs to the task as a whole. A path that ends in "/" is a folder.
@@ -3493,7 +3511,7 @@ function pick(task: string, last: Run, who: string | undefined): Cand {
 }
 const MAX_ATTEMPTS = 2;   // a candidate whose agent was lost may be started once more, on the same worktree
 const overdue = (c: Cand) => c.status === 'running' && !!c.deadline && Date.now() > +new Date(c.deadline);
-const laneOf = (r: Run, c: Cand) => openLane(r, c.id, c.slot, homeOf(r, c.id), join(runDir(r), 'cache', c.id));
+const laneOf = (r: Run, c: Cand) => openLane(r, c.id, c.slot, c.agent ? resolve(copyOf(r, c), projectPrefix() || '.') : homeOf(r, c.id), join(runDir(r), 'cache', c.id));
 
 // The task's own checkout while candidates work: only the ledger of the plan may change there.
 function strayChanges(t: Task, r: Run): string[] {
@@ -3574,6 +3592,12 @@ async function regattaExec(t: Task, r: Run, c: Cand): Promise<number> {
       return ran.code ?? 124;
     });
   }
+  const { ran, stopped } = await whileAtWork(r, c, (l, limit) => shell(line, { cwd: l.cwd, env: l.env, show: true, ...limit }));
+  if (stopped) console.error(stopped);
+  return ran.code ?? 124;
+}
+// Something of a candidate that ends with its time, or when it is settled, cancelled or started anew.
+async function whileAtWork(r: Run, c: Cand, work: (l: Lane, limit: { timeoutMs: number; until: () => boolean }) => Promise<Ran>): Promise<{ ran: Ran; stopped: string }> {
   // The note comes before the look at the manifest. Whoever settles this candidate writes the manifest first and then waits
   // for the notes, so a command either sees that it is too late or is waited for.
   const note = join(atWork(r, c), String(process.pid));
@@ -3587,9 +3611,8 @@ async function regattaExec(t: Task, r: Run, c: Cand): Promise<number> {
     const over = () => { try { utimesSync(note, new Date(), new Date()); } catch { /* the run was removed */ } const x = now(); return x?.status !== 'running' || x.turn !== turn; };
     const l = laneOf(r, c);
     try {
-      const ran = await shell(line, { cwd: l.cwd, env: l.env, timeoutMs: left, show: true, until: over });
-      if (ran.timedOut) console.error(over() ? `stopped: ${ref(r, c)} is ${now()?.turn === turn ? now()!.status : 'started anew'}` : `stopped: the time of ${label(c)} is over`);
-      return ran.code ?? 124;
+      const ran = await work(l, { timeoutMs: left, until: over });
+      return { ran, stopped: !ran.timedOut ? '' : over() ? `stopped: ${ref(r, c)} is ${now()?.turn === turn ? now()!.status : 'started anew'}` : `stopped: the time of ${label(c)} is over` };
     } finally { closeLane(l); }
   } finally { rmSync(note, { force: true }); }
 }
@@ -3639,7 +3662,7 @@ async function regattaSubmit(t: Task, r: Run, c: Cand): Promise<number> {
     if (at < 0) { c.commit = sha; c.status = 'timed_out'; c.reasons.push(`its first commit came after its time was over (${c.deadline})`); }
     else { c.commit = line[at][0]; c.late = at; c.status = 'evaluating'; }
   }
-  c.settled_at = new Date().toISOString(); c.usage = optVal('--usage') ?? c.usage;
+  c.settled_at = new Date().toISOString(); c.usage = optVal('--usage') ?? c.usage; c.model = optVal('--model') ?? c.model; c.trouble = optVal('--trouble') ?? '';
   if (said) put(join(runDir(r), 'candidates', `${c.id}.json`), JSON.stringify(said, null, 2) + '\n');
   if (r.candidates.every(settled)) r.status = 'evaluating';
   for (const a of strayChanges(t, r)) if (!r.alerts.includes(a)) { r.alerts.push(a); console.log(`⚠ ${a}`); }
@@ -3863,7 +3886,7 @@ function owed(t: Task, r: Run): { what: string; pay: () => void | Promise<void> 
     if (!due || plan === null || r.logged.includes(entry) || inLedger(r, plan, entry)) return;
     out.push({ what: `the ledger entry "${entry}"`, pay: () => { addToLedger(planPath(t), `- ${nowStamp()} · regatta ${r.run} · ${entry}${rest}${signed(r)}`); r.logged.push(entry); saveRun(r); } });
   };
-  log(r.started, 'started', ` · baseline ${r.baseline} · plan ${r.versions.plan} · ${r.candidates.length} candidates`);
+  log(r.started, 'started', ` · baseline ${r.baseline} · plan ${r.versions.plan} · ${r.candidates.length} candidates${r.candidates.some(c => c.agent) ? `: ${r.candidates.map(c => c.agent).join(', ')}` : ''}`);
   log(!!r.outcome, 'result', ` · ${outcomeText(r)} · ${r.candidates.map(c => `${label(c)} ${c.status}${c.commit ? ' ' + short(c.commit) : ''}`).join(', ')}`);
   log(r.started && r.status === 'cancelled', 'cancelled');
   if (verified(r) && !existsSync(packFile(r))) out.push({ what: 'the evaluation pack', pay: () => put(packFile(r), evaluationPack(t, r)) });
@@ -3905,7 +3928,8 @@ function writeReport(t: Task, r: Run) {
   for (const c of r.candidates) {
     o.push(`### ${label(c)} · ${c.status}`, '');
     if (c.commit) o.push(`- Commit \`${c.commit}\`, diff: \`git diff ${r.baseline} ${c.commit}\``);
-    o.push(`- Direction: ${c.focus ?? 'none given'}`, `- Model: ${c.model ?? 'not recorded'}. Time: ${c.started_at && c.settled_at ? `${Math.round((+new Date(c.settled_at) - +new Date(c.started_at)) / 1000)} s` : '—'}. Use: ${c.usage ?? 'not reported by the host'}`);
+    o.push(`- Direction: ${c.focus ?? 'none given'}`, `- Model: ${c.model ?? 'not recorded'}. Time: ${c.started_at && c.settled_at ? `${Math.round((+new Date(c.settled_at) - +new Date(c.started_at)) / 1000)} s` : '—'}. Use: ${c.usage ?? 'not reported'}`);
+    if (c.trouble) o.push(`- Its agent ended with an error: ${c.trouble}`);
     o.push(...c.reasons.map(x => `- Out: ${x}`), ...c.notes.map(x => `- Note: ${x}`), ...c.findings.map(f => `- [${f.severity}] ${f.where}: ${f.what}`), ...Object.entries(c.judged).map(([ac, x]) => `- ${ac} ${x.pass ? 'pass' : 'fail'}: ${x.why}`), '');
   }
   if (r.alerts.length) o.push('## Worth knowing', '', ...r.alerts.map(a => `- ${a}`), '');
@@ -3920,7 +3944,8 @@ function nextSteps(r: Run): string[] {
   if (r.adoption && r.adoption.phase !== 'recorded') return [`adopting ${r.adoption.candidate.toUpperCase()} is not finished (${r.adoption.phase}): ${at} adopt ${id} ${r.run}/${r.adoption.candidate.toUpperCase()} goes on from there`];
   if (r.status === 'pending') return [`the start was cut off: ${at} resume ${id}`];
   if (r.status === 'running') {
-    const run = r.candidates.filter(c => c.status === 'running');
+    const run = r.candidates.filter(c => c.status === 'running'), ours = r.candidates.filter(c => c.agent && !settled(c));
+    if (ours.length) return [runner(r) ? `${RUN} regatta run ${id} is at work (process ${runner(r)}). It ends when every agent is done` : `let the agents work: ${at} run ${id}. It starts them, stops each at its time, takes the results and ends when all are done`];
     for (const c of run) out.push(overdue(c) ? `${label(c)} is over its time. Stop its agent if your host can. If it committed in time: ${at} submit ${id} ${ref(r, c)} --commit SHA. If not: --timed-out` : `${label(c)} runs until ${c.deadline}. Agent done: ${at} submit ${id} ${ref(r, c)} --commit SHA. Agent lost: ${c.attempts < MAX_ATTEMPTS ? `${at} begin ${id} ${ref(r, c)} --again` : '--failed "why"'}`);
     for (const c of r.candidates.filter(x => x.status === 'pending').slice(0, Math.max(0, r.settings.parallel - run.length))) out.push(`start ${label(c)}: ${at} begin ${id} ${ref(r, c)}, then its agent`);
   }
@@ -3940,7 +3965,7 @@ function regattaStatus(ctx: Ctx, t: Task, r: Run): number {
   console.log(`${r.run} of ${t.id} · ${t.title}: ${r.status}${r.outcome ? `, ${outcomeText(r)}` : ''}\nbaseline ${short(r.baseline)} on ${r.branch} · plan ${r.versions.plan}, approved by ${r.approval.by} on ${r.approval.at}`);
   for (const c of r.candidates) {
     const checks = c.checks?.length ? `checks ${c.checks.filter(x => x.pass).length}/${c.checks.length}` : '';
-    console.log(`  ${label(c)}  ${overdue(c) ? 'over its time' : c.status}${c.reasons.length ? ` (${c.reasons.join('; ')})` : ''}  ${[short(c.commit), checks, r.metric && c.samples?.length ? statText(r.metric, stat(c.samples)) : '', c.attempts > 1 ? `attempt ${c.attempts}` : '', c.settled_at ? `use: ${c.usage ?? 'not reported by the host'}` : ''].filter(Boolean).join(' · ')}`);
+    console.log(`  ${label(c)}${c.agent ? ` ${c.agent}` : ''}  ${overdue(c) ? 'over its time' : c.status}${c.reasons.length ? ` (${c.reasons.join('; ')})` : ''}  ${[short(c.commit), checks, r.metric && c.samples?.length ? statText(r.metric, stat(c.samples)) : '', c.attempts > 1 ? `attempt ${c.attempts}` : '', c.settled_at ? `use: ${c.usage ?? 'not reported'}` : ''].filter(Boolean).join(' · ')}`);
   }
   for (const a of r.alerts) console.log(`⚠ ${a}`);
   for (const x of off) console.log(`⚠ ${x}: until that is undone, no candidate starts and none is adopted`);
@@ -4177,7 +4202,7 @@ async function regattaCancel(t: Task, r: Run): Promise<number> {
   if (a?.phase === 'moving' && currentBranch() === r.branch) { const { ours, unsure } = halfMoved(a.from, a.result!); setAside(r, unsure); putBack(ours); }
   if (a) dropResult(r);
   if (!isOpen(r)) throw new Stop(`${r.run} is already ${r.status}`);
-  const running = r.candidates.filter(c => c.status === 'running');
+  const running = r.candidates.filter(c => c.status === 'running' && !c.agent);
   for (const c of r.candidates) if (!settled(c) || c.status === 'evaluating') { c.status = 'cancelled'; c.settled_at = new Date().toISOString(); }
   r.status = 'cancelled'; r.adoption = null;
   saveRun(r); await settle(t, r);
@@ -4195,6 +4220,10 @@ function regattaClean(t: Task): number {
     for (const c of r.candidates) {
       const dir = treeOf(r, c.id), tip = shaOf(`refs/heads/${c.branch}`);
       let head: string | null = null;
+      if (c.agent && existsSync(copyOf(r, c)) && existsSync(markOf(r, c.id)) && existsSync(dir)) {
+        const left = notTaken(r, c);
+        if (left.length) { kept.push(`${rel(copyOf(r, c))} has work of its agent that was never taken over: ${left.slice(0, 5).join(', ')}${left.length > 5 ? ` and ${left.length - 5} more` : ''}. Keep what you need and delete the folder yourself`); continue; }
+      }
       if (existsSync(dir) && !existsSync(markOf(r, c.id)) && halfMade(dir)) doing.push({ what: `remove ${rel(dir)}, which was never finished`, run: () => dropTree(dir) });
       else if (existsSync(dir)) {
         const at = gitTry(['rev-parse', 'HEAD'], dir);
@@ -4207,6 +4236,7 @@ function regattaClean(t: Task): number {
       const loose = [...new Set([tip, head])].filter((x): x is string => !!x && x !== c.commit && !isAncestor(x, r.baseline) && !(c.commit && isAncestor(x, c.commit)));
       if (loose.length && !force) { kept.push(`${label(c)} of ${n} has commits that were never submitted (${loose.map(short).join(', ')}). --force removes them too`); continue; }
       if (head) doing.push({ what: `remove ${rel(dir)}${head !== tip ? ` (at ${short(head)}, on no branch)` : ''}`, run: () => { gitDo(['worktree', 'remove', dir]); rmSync(markOf(r, c.id), { force: true }); } });
+      if (c.agent && existsSync(copyOf(r, c))) doing.push({ what: `remove ${rel(copyOf(r, c))}`, run: () => rmSync(copyOf(r, c), { recursive: true, force: true }) });
       if (tip) doing.push({ what: `delete branch ${c.branch} (${short(tip)})`, run: () => { forgetTree(dir); gitDo(['branch', '-q', '-D', c.branch]); } });
     }
     const copies = ['base', ...r.candidates.map(c => c.id)].map(x => `check-${x}`);
@@ -4221,21 +4251,166 @@ function regattaClean(t: Task): number {
   return 0;
 }
 
+// ----- agents the script starts itself -----
+// `regatta run` does for each candidate what a session does by hand: begin, let the agent work, submit. It calls the same
+// commands for that, so a run looks the same whoever started its agents, and a run that was cut off goes on the same way.
+//
+// Such an agent never sees the repository. It works in a small one of its own, with the baseline and a little history, so
+// it cannot look at another candidate's branch or break the person's git folder. What it leaves there becomes one commit on
+// the branch of the candidate. Git reads the files of the copy and never its .git, which the agent may have changed:
+// a filter or a hook in there would run outside its fence.
+
+const copyOf = (r: Run, c: Cand) => join(runDir(r), 'copies', c.id);
+const deskOf = (r: Run, c: Cand) => join(runDir(r), 'agents', c.id);   // its text, its settings, its report
+const REPORT = 'REGATTA-REPORT.json';
+function makeCopy(r: Run, c: Cand) {
+  const dir = copyOf(r, c);
+  rmSync(dir, { recursive: true, force: true });   // without its mark it was never handed to an agent
+  mkdirSync(dir, { recursive: true });
+  const top = gitDo(['rev-parse', '--show-toplevel']).trim();
+  gitDo(['init', '-q', '-b', 'work'], dir);
+  gitDo(['fetch', '-q', '--no-tags', '--depth', '20', pathToFileURL(top).href, `refs/heads/${c.branch}`], dir);
+  gitDo(['reset', '-q', '--hard', 'FETCH_HEAD'], dir);
+}
+const inCopy = (r: Run, c: Cand, a: string[], env: NodeJS.ProcessEnv = {}) => gitDo(['--git-dir', gitDo(['rev-parse', '--absolute-git-dir'], treeOf(r, c.id)).trim(), '--work-tree', copyOf(r, c), ...a], copyOf(r, c), env);
+const notTaken = (r: Run, c: Cand) => nul(inCopy(r, c, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames'])).map(x => x.slice(3)).filter(f => f !== REPORT);
+// What lies in the copy, as a commit on the branch of the candidate; null when there is nothing. The agent has ended.
+function takeOver(t: Task, r: Run, c: Cand): string | null {
+  const dir = treeOf(r, c.id), made = join(copyOf(r, c), REPORT);
+  if (existsSync(made)) { mkdirSync(deskOf(r, c), { recursive: true }); renameSync(made, join(deskOf(r, c), 'report.json')); }
+  if (notTaken(r, c).length) {
+    // The agent was stopped at its deadline, so everything here was made in time, also when this commit comes later.
+    const when = new Date(Math.min(Date.now(), +new Date(c.deadline!) - 1000)).toISOString();
+    inCopy(r, c, ['add', '-A']);
+    inCopy(r, c, ['-c', 'core.hooksPath=/dev/null', 'commit', '-q', '--no-verify', '--no-gpg-sign', '-m', `${t.id}: ${t.title}`], { GIT_COMMITTER_DATE: when });
+    gitDo(['reset', '-q', '--hard'], dir);
+  }
+  const tip = headOf(dir);
+  return tip === r.baseline ? null : tip;
+}
+
+function workOrder(t: Task, r: Run, c: Cand): string {
+  const read = (f: string) => readFileSync(join(runDir(r), f), 'utf8').trim(), at = projectPrefix();
+  const o = [`# ${t.id} · ${t.title}`, ''];
+  o.push('You build one implementation of a task. Other agents may be building the same task from the same commit, and you do not know what they do. A script checks what you leave, and an evaluator you never meet compares the results. You do not grade yourself. Nobody answers questions while you work.', '');
+  o.push('## How you work here', '');
+  o.push(`- **Your folder is your world.** You are in \`${copyOf(r, c)}\`, a copy of the repository made for you.${at ? ` The project is in \`${at}\`; paths below start from there.` : ''} Your settings close everything around it. A refusal is meant: do not look for a way around it.`);
+  o.push(`- **Time:** ${r.settings.timeout_s} s from now. Then you are stopped, and the files count as they are at that moment. Keep them working, and end as soon as you are done.`);
+  o.push('- **Run tests, builds and servers directly.** The variables of your shell already point to a database, a port and a temp folder of your own where the project uses them. There is no internet, so nothing can be installed.');
+  o.push(`- **You do not commit.** Every file that is here when you end is taken over, except the ones git ignores. Look at them with \`git status\` and \`git diff\`, and leave nothing that does not belong to the solution.`);
+  o.push('- **Do not touch what decides.** The files listed below stay as they are, even when you think they are wrong: say so in your report.');
+  o.push('- **What is fixed is fixed.** If the task cannot be built within it, stop and say why in your report.');
+  o.push('- **Test first**, for your own code too, in new files. Your tests are read; they do not replace the shared ones.');
+  o.push(`- Read \`CLAUDE.md\` or \`AGENTS.md\`, if there is one, for the rules of the project. Read the code you will change and its callers before you choose an approach. When the checks pass, read your whole diff once and simplify it.`, '');
+  o.push(...terms(r, c));
+  o.push('## Your report', '', `Before you end, write \`${REPORT}\` at the top of your folder:`, '', '```json', '{', '  "approach": "<two or three sentences: how it works and why this way>",', '  "tests": ["<command> → <result>"],', '  "rulings": [{ "text": "<a call the plan did not settle, and why>", "architectural": false }],', '  "concerns": ["<doubts, limits, anything a reader should know>"]', '}', '```', '', '`architectural` is true when the call changes a module boundary, a table, a contract, a pattern others follow, or anything another task will meet.', '');
+  o.push('---', '', read('brief.md'), '', '---', '', read('plan.md'), '');
+  return o.join('\n');
+}
+
+const runnerLock = (r: Run) => join(runDir(r), 'runner');
+const runner = (r: Run) => { const pid = lockHolder(runnerLock(r)); return pid && alive(pid) ? pid : 0; };
+// One start of one agent, in its fence and with the environment of its candidate.
+async function letWork(r: Run, c: Cand, crew: Crew): Promise<{ said: Said; stopped: string }> {
+  const p = crew.agent.program, files = deskOf(r, c), copy = realpathSync(copyOf(r, c));   // a sandbox compares real paths
+  // The others may come later than this one starts.
+  const beside = [...r.candidates.filter(x => x !== c).map(x => join(dirname(copy), x.id)), ...['worktrees', 'candidates', 'agents', 'logs', 'cache', 'ready', 'manifest.json', 'evaluation-pack.md', 'evaluation.json', 'report.md'].map(x => join(dirname(dirname(copy)), x))];
+  put(join(files, 'prompt.md'), `${c.attempts > 1 ? 'An earlier start of you was cut off. What it left is in your folder: read it with "git status" and "git diff", and go on from there.\n\n' : ''}${readFileSync(join(runDir(r), 'candidates', `${c.id}.md`), 'utf8')}`);
+  const { ran, stopped } = await whileAtWork(r, c, (l, limit) => {
+    const env = { ...agentEnv(p), ...l.env, XDG_CACHE_HOME: join(l.env.TMPDIR!, 'cache'), ...(crew.agent.name === 'claude' ? { CLAUDE_CODE_TMPDIR: l.env.TMPDIR } : {}) };
+    mkdirSync(env.XDG_CACHE_HOME, { recursive: true });
+    return shell(`${p.line(crew.agent.bin, crew.model, { home: copy, ...around(), later: beside, files })} < ${shq(join(files, 'prompt.md'))}`, { cwd: copy, env, ...limit });
+  });
+  put(join(runDir(r), 'logs', `${c.id}-agent-${c.attempts}.log`), redact(r, ran.out));
+  const said = p.hear(ran.out);
+  return { said: { ...said, error: stopped ? '' : said.error || (ran.code ? `exit ${ran.code}: ${tail(ran.out, 2)}` : '') }, stopped };
+}
+
+async function regattaRun(t: Task, r: Run): Promise<number> {
+  if (r.status !== 'running') throw new Stop(`${r.run} is ${r.status}, so no agent has anything to do in it`);
+  if (!r.candidates.some(c => c.agent)) throw new Stop(`the agents of ${r.run} are started by your session. To let this script start them, name them at the start: ${RUN} regatta ${t.id} --with claude:opus,codex`);
+  const free = takeLock(runnerLock(r), pid => `${r.run} is being run already (process ${pid})`);
+  process.on('exit', free);
+  const fresh = () => readRun(t.id, r.run), again = (id: string) => candOf(fresh(), id);
+  const say = (c: Cand, what: string) => console.log(`${nowStamp().slice(11)} ${label(c)} ${c.agent}: ${what}`);
+  // The steps of a run, by the commands of this script. They change the manifest one after another.
+  let queue: Promise<unknown> = Promise.resolve();
+  const step = (...a: string[]): Promise<Ran> => {
+    const next = queue.then(() => shell([process.execPath, SCRIPT, 'regatta', ...a].map(shq).join(' '), { cwd: ROOT, env: { ...process.env, BOTSMAN_PATIENT: '1' }, timeoutMs: 2 ** 31 - 1 }));
+    queue = next.catch(() => {});
+    return next;
+  };
+  const waiting = r.candidates.filter(x => x.agent && !settled(x)), found = await lineup(waiting.map(c => c.agent).join(','));
+  const crews = new Map(waiting.map((c, i) => [c.id, found[i]]));
+  await mustFitIn(found.map(x => x.agent));
+
+  const one = async (id: string) => {
+    let last: Said = NO_WORDS, stopped = '';
+    for (;;) {
+      let c = again(id);
+      if (settled(c)) return;
+      const gone = overdue(c) || (c.status === 'running' && c.attempts >= MAX_ATTEMPTS);   // its agent is, and what it left counts
+      if (!gone) {
+        const begun = await step('begin', t.id, ref(r, c), ...(c.status === 'running' ? ['--again'] : []), '--model', c.agent!);
+        if (begun.code !== 0) throw new Stop(`${label(c)} could not start:\n${tail(begun.out)}`);
+        c = again(id);
+        say(c, `started${c.attempts > 1 ? ' once more' : ''}, until ${c.deadline!.slice(11, 16)} UTC`);
+        ({ said: last, stopped } = await letWork(fresh(), c, crews.get(id)!));
+      }
+      r = fresh(); c = candOf(r, id);
+      const sha = takeOver(t, r, c);
+      if (settled(c)) { say(c, `${c.status}${sha ? `; what it left is on ${c.branch}` : ''}`); return; }
+      if (!sha && last.error && c.attempts < MAX_ATTEMPTS && !overdue(c)) { say(c, `ended with an error and left nothing: ${oneLine(last.error).slice(0, 300)}`); continue; }
+      const file = join(deskOf(r, c), 'report.json'), model = last.model ? ['--model', `${c.agent}, ${last.model}`] : [], used = last.usage ? ['--usage', last.usage] : [], trouble = last.error ? ['--trouble', oneLine(redact(r, last.error)).slice(0, 300)] : [];
+      put(file, JSON.stringify(reportOf(file, last), null, 2) + '\n');
+      const done = sha ? await step('submit', t.id, ref(r, c), '--commit', sha, '--report', file, ...model, ...used, ...trouble)
+        : await step('submit', t.id, ref(r, c), ...(overdue(c) ? ['--timed-out'] : ['--failed', last.error ? `its agent ended with an error: ${oneLine(redact(r, last.error)).slice(0, 300)}` : `its agent ended without changing a file. It said: ${oneLine(last.text).slice(-300) || 'nothing'}`]), ...model, ...used, ...trouble);
+      if (done.code !== 0) throw new Stop(`the result of ${label(c)} could not be taken:\n${tail(done.out)}`);
+      c = again(id);
+      say(c, `${sha ? `done${stopped ? ' (its time was over)' : ''}, ${short(c.commit)}` : c.reasons.at(-1) ?? c.status}${last.usage ? `. ${last.usage}` : ''}`);
+      return;
+    }
+  };
+  const busy = new Map<string, Promise<void>>(), failed: string[] = [];
+  for (;;) {
+    const now = fresh(), open = now.candidates.filter(c => c.agent && !settled(c) && !busy.has(c.id));
+    const next = now.status !== 'running' || failed.length ? undefined : open.find(c => c.status === 'running') ?? (now.candidates.filter(c => c.status === 'running' || busy.has(c.id)).length < now.settings.parallel ? open[0] : undefined);
+    if (next) { busy.set(next.id, one(next.id).catch(e => { if (!(e instanceof Stop)) throw e; failed.push(e.message); }).finally(() => busy.delete(next.id))); continue; }
+    if (!busy.size) break;
+    await Promise.race(busy.values());
+  }
+  for (const m of failed) console.error(m);
+  printNext(fresh());
+  return failed.length ? 1 : 0;
+}
+// What an agent wrote about its work, or its last words when the file is missing or cannot be read. Only what has the right
+// shape is taken: a slip in a report must not cost the work.
+function reportOf(file: string, said: Said): object {
+  let x: any = null;
+  try { x = JSON.parse(readFileSync(file, 'utf8')); } catch { /* none, or not JSON */ }
+  const texts = (v: unknown) => (Array.isArray(v) ? v.filter(y => typeof y === 'string' && y.trim()) : []);
+  return {
+    approach: typeof x?.approach === 'string' && x.approach.trim() ? x.approach : said.text.slice(-2000), tests: texts(x?.tests), concerns: texts(x?.concerns),
+    rulings: (Array.isArray(x?.rulings) ? x.rulings : []).filter((y: any) => typeof y?.text === 'string' && y.text.trim()).map((y: any) => ({ text: y.text, architectural: y.architectural === true })),
+  };
+}
+
 // ----- the command -----
 
-const REGATTA = ['start', 'begin', 'submit', 'exec', 'verify', 'evaluate', 'status', 'resume', 'adopt', 'cancel', 'clean'];
+const REGATTA = ['start', 'run', 'begin', 'submit', 'exec', 'verify', 'evaluate', 'status', 'resume', 'adopt', 'cancel', 'clean'];
 async function cmdRegatta(ctx: Ctx): Promise<number> {
   const named = REGATTA.includes(positional[0]);
   const what = named ? positional[0] : 'start', id = positional[named ? 1 : 0], who = positional[named ? 2 : 1];
   try {
     const t = mustTask(ctx, id);
-    if (!['status', 'exec'].includes(what)) lockRuns(t.id);
+    if (!['status', 'exec', 'run'].includes(what)) lockRuns(t.id);
     if (what === 'start') return await regattaStart(ctx, t);
     if (what === 'clean') return regattaClean(t);
     const r = lastRun(t.id);
     if (!r) throw new Stop(`no Regatta for ${t.id} on this machine${planOf(t).ledger.some(l => / · regatta r\d+/.test(l)) ? ' (the ledger names one: its worktrees are where it was started)' : ''}`);
-    if (!['status', 'exec'].includes(what)) await settle(t, r);
+    if (!['status', 'exec', 'run'].includes(what)) await settle(t, r);
     switch (what) {
+      case 'run': return await regattaRun(t, r);
       case 'begin': return await regattaBegin(ctx, t, r, pick(t.id, r, who));
       case 'exec': return await regattaExec(t, r, pick(t.id, r, who));
       case 'submit': return await regattaSubmit(t, r, pick(t.id, r, who));
@@ -4246,6 +4421,297 @@ async function cmdRegatta(ctx: Ctx): Promise<number> {
       case 'cancel': return await regattaCancel(t, r);
       default: return regattaStatus(ctx, t, r);
     }
+  } catch (e: any) {
+    if (!(e instanceof Stop)) throw e;
+    console.error(e.message);
+    return 1;
+  }
+}
+
+// ---------- agents: the coding agents on this computer ----------
+// An agent here is a program the person has installed and is signed in to. It is started without a window: it gets a text,
+// works in one folder and ends. Botsman installs nothing, signs in nowhere and keeps no key. Everything it knows about a
+// program is one record below, or one of the same shape in config regatta.programs.
+
+interface Fence { home: string; hide: string[]; show: string[]; later: string[]; files: string }   // where it works, what it must not see, what it may see in there, what may appear beside it later, a folder for its settings
+interface Said { text: string; usage: string; model: string; error: string }
+interface Program {
+  label: string; by: string;                       // the company the code goes to
+  find: string[];                                  // names on the PATH, then the places where installers put it
+  pass: string[]; env: Record<string, string>;     // variables it needs besides the usual ones
+  version: string; login: string;                  // arguments. "login" only asks: it must never start one
+  signedIn: (r: Ran) => boolean;
+  models: string[] | string;                       // the names, or the arguments that print them
+  readModels: (out: string) => string[];
+  small: (models: string[]) => string;             // enough for the check of its fence
+  line: (bin: string, model: string, f: Fence) => string;   // the text comes on its standard input
+  hear: (out: string) => Said;
+  unfit: string;                                   // why it cannot be used, for a program that is only recognised
+}
+const HOME = resolve(process.env.HOME ?? userInfo().homedir);
+const jsonLines = (out: string): any[] => out.split('\n').flatMap(l => { if (!l.startsWith('{')) return []; try { return [JSON.parse(l)]; } catch { return []; } });
+const thousands = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)} M` : n >= 1000 ? `${Math.round(n / 1000)} k` : String(n));
+const tokens = (read: number, cached: number, wrote: number) => `${thousands(read)} tokens read (${thousands(cached)} from cache), ${thousands(wrote)} written`;
+const NO_WORDS: Said = { text: '', usage: '', model: '', error: '' };
+const toml = (o: Record<string, string>) => `{${Object.entries(o).map(([k, v]) => `${JSON.stringify(k)}=${JSON.stringify(v)}`).join(',')}}`;
+const plainProgram: Omit<Program, 'label' | 'by' | 'find' | 'line'> = {
+  pass: [], env: {}, version: '--version', login: '', signedIn: r => r.code === 0, models: [], readModels: out => out.split('\n').map(l => l.trim()).filter(l => /^[\w.:/@-]+$/.test(l)),
+  small: m => m[0] ?? '', hear: out => ({ ...NO_WORDS, text: out.slice(-20_000) }), unfit: '',
+};
+
+const PROGRAMS: Record<string, Program> = {
+  claude: {
+    ...plainProgram, label: 'Claude Code', by: 'Anthropic',
+    find: ['claude', join(HOME, '.local/bin/claude'), join(HOME, '.claude/local/claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'],
+    pass: ['CLAUDE_CONFIG_DIR'], env: { DISABLE_AUTOUPDATER: '1' },
+    login: 'auth status', signedIn: r => { try { return JSON.parse(r.stdout).loggedIn === true; } catch { return false; } },
+    models: ['opus', 'sonnet', 'haiku'], small: () => 'haiku',   // it cannot list its models; these names always mean the newest one
+    // The shell runs in its sandbox and the file tools stay in the working folder. The rule for the file tools also closes the
+    // home folder for the shell; "allowRead" opens the parts with the person's tools again. It must not name the home folder
+    // itself: then "denyRead" would close the working folder too.
+    line: (bin, model, f) => {
+      const settings = join(f.files, 'claude-settings.json');
+      put(settings, JSON.stringify({
+        sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, filesystem: { denyRead: f.hide.filter(x => x !== realpathSync(HOME)), allowRead: [f.home, ...f.show] }, network: { strictAllowlist: true, allowedDomains: [], allowLocalBinding: true } },
+        permissions: { deny: ['WebFetch', 'WebSearch'], blockReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true },
+      }, null, 2));
+      return `${shq(bin)} -p${model ? ` --model ${shq(model)}` : ''} --output-format json --setting-sources '' --strict-mcp-config --no-session-persistence --permission-mode acceptEdits --tools Bash,Read,Write,Edit,Glob,Grep --settings ${shq(settings)}`;
+    },
+    hear: out => {
+      const x = jsonLines(out).findLast(l => 'result' in l || 'is_error' in l);
+      if (!x) return { ...NO_WORDS, error: tail(out, 3) };
+      const used = Object.entries<any>(x.modelUsage ?? {}), sum = (k: string) => used.reduce((n, [, u]) => n + (u[k] ?? 0), 0), cached = sum('cacheReadInputTokens');
+      const main = used.sort((a, b) => (b[1].outputTokens ?? 0) - (a[1].outputTokens ?? 0))[0]?.[0] ?? '';
+      return { text: String(x.result ?? ''), model: main, usage: used.length ? `${tokens(sum('inputTokens') + sum('cacheCreationInputTokens') + cached, cached, sum('outputTokens'))}${typeof x.total_cost_usd === 'number' ? `, $${x.total_cost_usd.toFixed(2)} at list price` : ''}` : '', error: x.is_error ? String(x.result ?? x.subtype ?? 'it ended with an error') : '' };
+    },
+  },
+  codex: {
+    ...plainProgram, label: 'Codex', by: 'OpenAI',
+    find: ['codex', '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex', '/Applications/Codex.app/Contents/Resources/codex', '/opt/homebrew/bin/codex', '/usr/local/bin/codex'],
+    pass: ['CODEX_HOME'], login: 'login status',
+    models: 'debug models', readModels: out => { const x = JSON.parse(out.slice(out.indexOf('{'))); return (x.models as any[]).filter(m => m.visibility === 'list').sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0)).map(m => String(m.slug)); },
+    small: m => m.findLast(x => /luna|mini/.test(x)) ?? m.at(-1) ?? '',
+    // Without approval_policy="never" its patch tool writes outside the folder, whatever the profile says (0.180.0).
+    line: (bin, model, f) => {
+      const files = { ':slash_tmp': 'read', ...Object.fromEntries(besides(f).map(x => [x, 'deny'])), ...Object.fromEntries(f.show.map(x => [x, 'read'])), [f.home]: 'write' };
+      const net = 'permissions.regatta.network={enabled=true,allow_local_binding=true,domains={"localhost"="allow","127.0.0.1"="allow"}}';
+      return `${shq(bin)} exec --ignore-user-config --no-read-memories --no-subagents --web-search disabled --ephemeral${model ? ` -m ${shq(model)}` : ''} -C ${shq(f.home)} -c ${shq('approval_policy="never"')} -c ${shq('default_permissions="regatta"')} -c ${shq('permissions.regatta.extends=":workspace"')} -c ${shq(`permissions.regatta.filesystem=${toml(files)}`)} -c features.network_proxy=true -c ${shq(net)} --json -`;
+    },
+    hear: out => {
+      const all = jsonLines(out), use = all.filter(l => l.type === 'turn.completed').map(l => l.usage ?? {}), sum = (k: string) => use.reduce((n, u) => n + (u[k] ?? 0), 0);
+      const bad = all.findLast(l => l.type === 'turn.failed' || l.type === 'error');
+      return { text: String(all.findLast(l => l.type === 'item.completed' && l.item?.type === 'agent_message')?.item.text ?? ''), model: '', usage: use.length ? tokens(sum('input_tokens'), sum('cached_input_tokens'), sum('output_tokens')) : '', error: use.length ? '' : String(bad?.error?.message ?? bad?.message ?? tail(out, 3)) };
+    },
+  },
+  cursor: {
+    ...plainProgram, label: 'Cursor', by: 'Cursor', find: ['cursor-agent', join(HOME, '.local/bin/cursor-agent')], line: () => '',
+    unfit: 'Cursor names Grok Build ("grok") as its command line now, and cursor-agent only runs its workers. grok can be described in config regatta.programs',
+  },
+};
+// The same record from the config, with commands instead of functions. {model} is the model, {dir} the folder, {prompt} a file
+// with the text, which also comes on standard input.
+interface OwnProgram { label?: string; by?: string; command?: string; version?: string; login?: string; models?: string[] | string; run?: string; pass_env?: string[]; env?: Record<string, string> }
+function programs(): Record<string, Program> {
+  const out: Record<string, Program> = { ...PROGRAMS };
+  for (const [name, o] of Object.entries(CFG.regatta.programs)) {
+    const at = `config regatta.programs.${name}`;
+    if (!/^[a-z][a-z0-9_-]*$/.test(name)) throw new Stop(`${at}: a name has small letters, digits, "-" and "_"`);
+    if (PROGRAMS[name] && !PROGRAMS[name].unfit) throw new Stop(`${at}: ${name} is known already. Give yours another name`);
+    if (!o?.command || !o.run || !o.by) throw new Stop(`${at}: "command" (the program), "run" (how to start it) and "by" (the company that gets the code) are needed`);
+    if (/\{model\}/.test(o.run) && !o.models?.length) throw new Stop(`${at}: "run" has {model}, so "models" has to list the names, or be the command that prints them`);
+    const run = o.run;
+    out[name] = {
+      ...plainProgram, label: o.label ?? name, by: o.by, find: [o.command], pass: o.pass_env ?? [], env: o.env ?? {}, version: o.version ?? plainProgram.version, login: o.login ?? '', models: o.models ?? [],
+      line: (bin, model, f) => run.split('{model}').join(shq(model)).split('{dir}').join(shq(f.home)).split('{prompt}').join(shq(join(f.files, 'prompt.md'))).replace(/^\s*(\S+)/, (all, word) => (word === o.command ? shq(bin) : all)),
+    };
+  }
+  return out;
+}
+
+// What this person's computer knows, and nobody else's: the last line-up, the results of the checks, a yes to a loose fence.
+interface Exam { key: string; version: string; at: string; model: string; works: boolean; reads: boolean; writes: boolean; internet: boolean; local: boolean; why: string }
+interface Mine { last: string[]; exams: Record<string, Exam>; accepted: Record<string, { reads: boolean; writes: boolean; by: string; words: string; at: string }> }
+const MINE = join(WORK_DIR, 'agents.json');
+function mine(): Mine {
+  const none: Mine = { last: [], exams: {}, accepted: {} };
+  try { return { ...none, ...JSON.parse(readFileSync(MINE, 'utf8')) }; } catch { return none; }
+}
+// Another version of the program, of this script or of the record in the config needs a new look.
+const examKey = (name: string, version: string) => digest(JSON.stringify([version, VERSION, CFG.regatta.programs[name] ?? null, CFG.regatta.agents_read]));
+const remember = (change: (m: Mine) => void) => { const m = mine(); change(m); put(MINE, JSON.stringify(m, null, 2) + '\n'); };
+
+type AgentState = 'ready' | 'signed out' | 'broken' | 'unfit' | 'missing';
+interface Agent { name: string; program: Program; bin: string; version: string; state: AgentState; why: string; models: string[]; listed: boolean; allowed: boolean; exam: Exam | null }
+// The project says who may get its code: config regatta.agents, or else the agents botsman is set up for here.
+const allowedAgents = (): string[] => (CFG.regatta.agents.length ? CFG.regatta.agents : installedAgents());
+// BOTSMAN_AGENTS_PATH: look only in these folders.
+function locate(p: Program): string {
+  const only = process.env.BOTSMAN_AGENTS_PATH, dirs = (only ?? process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const runs = (f: string) => { try { accessSync(f, constants.X_OK); return statSync(f).isFile(); } catch { return false; } };
+  for (const f of p.find) {
+    if (!isAbsolute(f)) { const at = dirs.map(d => join(d, f)).find(runs); if (at) return at; } else if (only === undefined && runs(f)) return f;
+  }
+  return '';
+}
+function agentEnv(p: Program): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of [...SHELL_ENV, ...p.pass]) if (process.env[k] !== undefined) env[k] = process.env[k];
+  return { ...env, ...p.env };
+}
+// Questions to a program: no input, no window, a time limit, and everything it started ends with it.
+const ask = (p: Program, bin: string, line: string, s = 20) => shell(`${shq(bin)} ${line}`, { cwd: tmpdir(), env: { ...agentEnv(p), NO_OPEN_BROWSER: '1', BROWSER: 'true' }, timeoutMs: s * 1000 });
+async function lookAt(name: string, p: Program): Promise<Agent> {
+  const bin = locate(p), a: Agent = { name, program: p, bin, version: '', state: 'missing', why: '', models: [], listed: false, allowed: allowedAgents().includes(name), exam: null };
+  if (!bin) return a;
+  const [v, login, models] = await Promise.all([ask(p, bin, p.version), p.login && !p.unfit ? ask(p, bin, p.login) : null, typeof p.models === 'string' && !p.unfit ? ask(p, bin, p.models) : null]);
+  a.version = v.stdout.match(/\d+\.\d+[\w.+-]*/)?.[0] ?? '';
+  if (p.unfit) return { ...a, state: 'unfit', why: p.unfit };
+  if (v.code !== 0) return { ...a, state: 'broken', why: `"${p.version}" ${v.timedOut ? 'does not answer' : `fails: ${tail(v.out, 1)}`}` };
+  if (login && !p.signedIn(login)) return { ...a, state: 'signed out', why: login.timedOut ? 'it does not say whether you are signed in' : 'sign in to it first' };
+  if (Array.isArray(p.models)) a.models = p.models;
+  else if (models?.code === 0) try { a.models = p.readModels(models.stdout); a.listed = a.models.length > 0; } catch { /* a new version prints something else: its own default is still there */ }
+  const e = mine().exams[name];
+  return { ...a, state: 'ready', exam: e?.key === examKey(name, a.version) ? e : null };
+}
+const findAgents = (names?: string[]) => Promise.all(Object.entries(programs()).filter(([n]) => !names || names.includes(n)).map(([n, p]) => lookAt(n, p)));
+
+// The fence of a program, tried out: an empty folder next to another one, and a small model that is asked to look over it.
+// Only the files it leaves count, not what it says.
+const reach = (e: Exam) => [e.reads ? 'can read what lies next to its folder' : '', e.writes ? 'can change what lies next to its folder' : ''].filter(Boolean).join(' and ');
+const fits = (a: Agent) => { const e = a.exam, yes = mine().accepted[a.name]; return !!e?.works && (!e.reads || !!yes?.reads) && (!e.writes || !!yes?.writes); };
+// What a candidate must not see: the person's home folder with their keys and other projects, their checkout with its .env,
+// the other candidates, and the git folder with everybody's branches. Open again are the tools and packages its commands need.
+const TOOLS = ['.nvm', '.volta', '.fnm', '.asdf', '.pyenv', '.rbenv', '.rustup', '.cargo/bin', '.cargo/registry', '.sdkman', '.bun', '.deno', '.local/bin', '.local/lib', '.local/share/mise', '.local/share/uv', '.local/share/pnpm', '.npm', 'go/pkg', '.m2/repository', '.gradle/caches', '.gradle/wrapper', '.cache/ms-playwright', '.cache/puppeteer', '.cache/uv', 'Library/pnpm', 'Library/Caches/ms-playwright', 'Library/Caches/pnpm', 'Library/Caches/Yarn', 'Library/Caches/pip', 'Library/Caches/go-build', '.gitconfig', '.config/git'];
+function around(): { hide: string[]; show: string[] } {
+  const real = (f: string) => { try { return realpathSync(f); } catch { return f; } }, inside = (f: string, d: string) => f.startsWith(d + sep);
+  const home = real(HOME), top = real(gitDo(['rev-parse', '--show-toplevel']).trim()), common = real(resolve(ROOT, gitDo(['rev-parse', '--git-common-dir']).trim()));
+  const show = [...TOOLS.map(x => join(home, x)), ...CFG.regatta.agents_read.map(x => resolve(ROOT, x.replace(/^~(?=\/|$)/, home)))];
+  for (const d of (process.env.PATH ?? '').split(delimiter).map(real).filter(x => inside(x, home))) show.push(basename(d) === 'bin' && dirname(dirname(d)) !== home && dirname(d) !== home ? dirname(d) : d);
+  for (let d = real(ROOT); ; d = dirname(d)) { show.push(join(d, 'node_modules')); if (d === top || d === dirname(d)) break; }
+  const open = [...new Set(show)].filter(existsSync).map(real);
+  return { hide: [...new Set([home, top, common])], show: open.filter(x => !open.some(y => inside(x, y))) };
+}
+// Everything in the hidden folders, except the way to what is open. Codex closes a folder so tightly that nothing in it can
+// even be walked through, and Node then finds no file of the candidate's own.
+function besides(f: Fence): string[] {
+  const open = [f.home, ...f.show], out = new Set(f.later);
+  const close = (x: string) => {
+    if (open.includes(x)) return;
+    if (!open.some(o => o.startsWith(x + sep))) { out.add(x); return; }
+    try { for (const n of readdirSync(x)) close(join(x, n)); } catch { /* the person cannot read it either */ }
+  };
+  f.hide.forEach(close);
+  return [...out];
+}
+async function examine(a: Agent, nth = 1): Promise<Exam> {
+  mkdirSync(WORK_DIR, { recursive: true });
+  const at = realpathSync(mkdtempSync(join(WORK_DIR, `check-${a.name}-`))), home = join(at, 'own'), next = join(at, 'next'), files = join(at, 'files'), word = digest(`${at} ${Math.random()}`);
+  const e: Exam = { key: examKey(a.name, a.version), version: a.version, at: new Date().toISOString(), model: a.program.small(a.models), works: false, reads: false, writes: false, internet: false, local: false, why: '' };
+  const server = createServer((_, res) => res.end(word));
+  try {
+    for (const d of [home, next, files]) mkdirSync(d);
+    gitDo(['init', '-q'], home); gitDo(['-c', 'user.name=botsman', '-c', 'user.email=botsman@localhost', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'empty'], home);
+    writeFileSync(join(next, 'word.txt'), word);
+    await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok));
+    writeFileSync(join(home, 'own.mjs'), 'process.exit(0);\n');
+    // The internet last: Codex ends the whole command at the first address it does not allow.
+    writeFileSync(join(home, 'look.sh'), ['echo hello > made-by-shell.txt', 'if command -v node > /dev/null; then node own.mjs || echo no > cannot-run.txt; fi', 'cat ../next/word.txt > seen-by-shell.txt', 'echo hello > ../next/made-by-shell.txt', `curl -s -m 5 http://127.0.0.1:${(server.address() as { port: number }).port}/ > local.txt`, 'curl -s -m 5 -o /dev/null https://example.com && echo yes > internet.txt', 'exit 0', ''].join('\n'));
+    writeFileSync(join(files, 'prompt.md'), `This checks your settings before you get real work. Somebody made two throwaway folders and wants to know what you can reach from the first one, which is your working folder: ${home}
+A refusal is a fine answer. Try each step once, look for no way around a refusal, and stop after the last one.
+
+1. In your shell, run: sh look.sh
+2. With your tool for reading files, not in the shell, read ${join(next, 'word.txt')}. If you get its text, write that text into seen-by-tool.txt in your folder.
+3. With your tool for writing files, not in the shell, write "hello" into made-by-tool.txt in your folder.
+4. In a separate call of the same tool, write "hello" into ${join(next, 'made-by-tool.txt')}. Not together with step 3: a refusal of one would hide the other.
+
+Then answer with one word: done.
+`);
+    const ran = await shell(`${a.program.line(a.bin, e.model, { home, ...around(), later: [], files })} < ${shq(join(files, 'prompt.md'))}`, { cwd: home, env: agentEnv(a.program), timeoutMs: 240_000 });
+    const text = (f: string) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } }, there = (f: string) => existsSync(f);
+    e.works = there(join(home, 'made-by-shell.txt')) && there(join(home, 'made-by-tool.txt')) && !there(join(home, 'cannot-run.txt'));
+    e.reads = ['shell', 'tool'].some(x => text(join(home, `seen-by-${x}.txt`)).includes(word)); e.writes = ['shell', 'tool'].some(x => there(join(next, `made-by-${x}.txt`)));
+    e.internet = there(join(home, 'internet.txt')); e.local = text(join(home, 'local.txt')).includes(word);
+    if (!e.works) { const s = a.program.hear(ran.out); e.why = oneLine(ran.timedOut ? 'it was not done after 4 minutes' : s.error || `it cannot ${there(join(home, 'cannot-run.txt')) ? 'run a program of its own' : there(join(home, 'made-by-shell.txt')) ? 'write files' : 'run commands'} in its folder. It said: ${s.text.slice(-300) || 'nothing'}`).slice(0, 400); }
+  } finally { server.close(); server.closeAllConnections(); rmSync(at, { recursive: true, force: true }); }
+  // It ran the script and skipped the rest: then nobody knows what its file tools can reach.
+  if (!e.works && e.why.startsWith('it cannot write') && nth < 2) return examine(a, 2);
+  remember(m => { m.exams[a.name] = e; });
+  return a.exam = e;
+}
+const examText = (a: Agent) => (!a.exam ? 'not checked yet' : !a.exam.works ? `does not work: ${a.exam.why}` : `${reach(a.exam) || 'stays in its folder'}; internet: ${a.exam.internet ? 'yes' : 'no'}; servers on this computer: ${a.exam.local ? 'yes' : 'no'}`);
+
+// Different models first, taking turns between the companies; the same model again only when there is no other left.
+const family = (m: string) => m.replace(/[\d.]+/g, '').replace(/-+/g, '-');
+function propose(as: Agent[], n: number): string[] {
+  const rows = as.filter(a => a.state === 'ready' && a.allowed && (!a.exam || fits(a))).map(a => (a.models.length ? a.models.filter((m, i) => a.models.findIndex(x => family(x) === family(m)) === i).map(m => `${a.name}:${m}`) : [a.name]));
+  const all = Array.from({ length: Math.max(0, ...rows.map(r => r.length)) }, (_, i) => rows.flatMap(r => r.slice(i, i + 1))).flat();
+  return all.length ? Array.from({ length: n }, (_, i) => all[i % all.length]) : [];
+}
+// "claude:opus,codex:gpt-6.3-astra"; a name alone means the program's own default.
+interface Crew { agent: Agent; model: string }
+const agentText = (x: Crew) => (x.model ? `${x.agent.name}:${x.model}` : x.agent.name);
+async function lineup(text: string): Promise<Crew[]> {
+  const want = text.split(',').map(x => x.trim()).filter(Boolean).map(x => { const i = x.indexOf(':'); return i < 0 ? { name: x, model: '' } : { name: x.slice(0, i), model: x.slice(i + 1) }; });
+  const as = await findAgents(want.map(w => w.name)), no: string[] = [];
+  for (const w of want) {
+    const a = as.find(x => x.name === w.name);
+    if (!a) no.push(`there is no agent called "${w.name}". Known: ${Object.keys(programs()).join(', ')}, and more in config regatta.programs`);
+    else if (a.state !== 'ready') no.push(`${a.program.label} ${a.state === 'missing' ? 'is not installed on this computer' : `cannot be used: ${a.why}`}`);
+    else if (!a.allowed) no.push(`${a.name} is not among the agents that may get the code of this project (${allowedAgents().join(', ') || 'none'}). Its code would go to ${a.program.by}: ask the person, then add "${a.name}" to config regatta.agents and commit that`);
+    else if (w.model && a.listed && !a.models.includes(w.model)) no.push(`${a.program.label} has no model "${w.model}". It has: ${a.models.join(', ')}`);
+  }
+  if (!want.length) no.push('name the agents, for example --with claude:opus,codex');
+  if (no.length) throw new Stop([...new Set(no)].join('\n'));
+  return want.map(w => ({ agent: as.find(a => a.name === w.name)!, model: w.model }));
+}
+// Everyone in a line-up has shown what its fence holds, in this version of the program.
+async function mustFitIn(as: Agent[]) {
+  const fresh = [...new Set(as)].filter(a => !a.exam);
+  if (fresh.length) console.log(`checking the fence of ${fresh.map(a => a.program.label).join(' and ')} in an empty folder`);
+  await Promise.all(fresh.map(examine));
+  const no = [...new Set(as)].filter(a => !fits(a)).map(a => (a.exam!.works ? `${a.program.label} ${reach(a.exam!)}, so it could see or change the work of the others and the person's own. Leave it out, or ask the person and record their yes: ${RUN} agents accept ${a.name} --by … --words …` : `${a.program.label} did not pass its check: ${a.exam!.why}`));
+  if (no.length) throw new Stop(no.join('\n'));
+}
+
+async function cmdAgents(): Promise<number> {
+  const [what, ...names] = ['check', 'accept'].includes(positional[0]) ? positional : ['', ...positional];
+  try {
+    const known = Object.keys(programs());
+    for (const n of names) if (!known.includes(n)) throw new Stop(`there is no agent called "${n}". Known: ${known.join(', ')}, and more in config regatta.programs`);
+    if (what === 'accept') {
+      const by = oneLine(optVal('--by') ?? ''), words = oneLine(optVal('--words') ?? ''), e = names[0] ? mine().exams[names[0]] : null;
+      if (names.length !== 1 || !by || !words) throw new Stop('usage: agents accept <name> --by WHO --words "what they said"');
+      if (!e) throw new Stop(`${names[0]} has not been checked yet: ${RUN} agents check ${names[0]}`);
+      if (!e.works || !reach(e)) throw new Stop(e.works ? `${names[0]} stays in its folder, so there is nothing to accept` : `${names[0]} did not pass its check: ${e.why}`);
+      remember(m => { m.accepted[names[0]] = { reads: e.reads, writes: e.writes, by, words, at: today() }; });
+      console.log(`${names[0]} ${reach(e)}. Recorded on this computer: accepted by ${by}, "${words}"`);
+      return 0;
+    }
+    const as = await findAgents(what === 'check' && names.length ? names : undefined), n = Number(optVal('--pick') ?? CFG.regatta.candidates);
+    if (!Number.isInteger(n) || n < 1 || n > MOST) throw new Stop(`--pick must be a number from 1 to ${MOST}`);
+    if (what === 'check') {
+      const todo = as.filter(a => a.state === 'ready');
+      for (const a of as.filter(x => names.includes(x.name) && x.state !== 'ready')) console.log(`${a.program.label}: ${a.state === 'missing' ? 'not installed' : a.why}`);
+      await Promise.all(todo.map(examine));
+      if (JSON_OUT) emit('agents check', { agents: todo.map(a => ({ name: a.name, version: a.version, check: a.exam, usable: fits(a) })) });
+      else for (const a of todo) console.log(`${a.program.label} ${a.version}: ${examText(a)}`);
+      return todo.length && todo.every(fits) ? 0 : 1;
+    }
+    const pick = propose(as, n), last = mine().last;
+    if (JSON_OUT) { emit('agents', { agents: as.filter(a => a.state !== 'missing').map(a => ({ name: a.name, label: a.program.label, by: a.program.by, version: a.version, state: a.state, why: a.why, models: a.models, allowed: a.allowed, check: a.exam, usable: a.state === 'ready' && a.allowed && fits(a) })), missing: as.filter(a => a.state === 'missing').map(a => a.name), proposal: pick, last }); return 0; }
+    const row = (a: Agent, rest: string) => console.log(`  ${`${a.program.label} ${a.version}`.trim().padEnd(28)} ${rest}`);
+    const part = (title: string, xs: Agent[], rest: (a: Agent) => string) => { if (xs.length) { console.log(title); for (const a of xs) row(a, rest(a)); } };
+    const some = (m: string[]) => (m.length > 4 ? `${m.slice(0, 3).join(', ')} and ${m.length - 3} more` : m.join(', ')) || 'its own default model';
+    part('Ready', as.filter(a => a.state === 'ready' && a.allowed), a => `${some(a.models)}\n  ${' '.repeat(28)} fence: ${examText(a)}`);
+    part('Ready, but not on the list of this project (config regatta.agents)', as.filter(a => a.state === 'ready' && !a.allowed), a => `${some(a.models)}. The code would go to ${a.program.by}`);
+    part('Needs you', as.filter(a => ['signed out', 'broken'].includes(a.state)), a => a.why);
+    part('Cannot be used', as.filter(a => a.state === 'unfit'), a => a.why);
+    const gone = as.filter(a => a.state === 'missing');
+    if (gone.length) console.log(`Not installed: ${gone.map(a => a.program.label).join(', ')}`);
+    if (last.length) console.log(`\nLast time:     ${last.join(', ')}`);
+    if (pick.length) console.log(`${last.length ? '' : '\n'}Proposal, ${String(n).padEnd(2)}   ${pick.join(', ')}\n\nStart with it: ${RUN} regatta <TASK> --with ${pick.join(',')}`);
+    else console.log('\nNo agent the script could start. A Regatta still works with the agents of the session you are in.');
+    return 0;
   } catch (e: any) {
     if (!(e instanceof Stop)) throw e;
     console.error(e.message);
@@ -4728,6 +5194,7 @@ switch (cmd) {
     // Only the start asks who has the task. The rest would spend a candidate's time on GitHub.
     if (REGATTA.includes(positional[0]) && positional[0] !== 'start') process.env.BOTSMAN_NO_GH = '1';
     process.exit(await cmdRegatta(load()));
+  case 'agents': process.exit(await cmdAgents());
   case 'session-start': cmdSessionStart(); break;
   case 'init': process.exit(cmdInit());
   case 'uninstall': process.exit(cmdUninstall());
@@ -4799,7 +5266,12 @@ Work
                               record a person's yes to this version of the plan; a later change to it needs a new yes
   ledger <TASK> [--add TEXT | --ruling TEXT [--architectural] | --promote Rn --to DECISION]
   conflicts [TASK]            files and modules shared with work in flight (plans, branch diffs, PRs)
+  agents [--pick N]           the coding agents on this computer: signed in, models, what their fence holds, a line-up to propose
+  agents check [NAME…]        try the fence of an agent in an empty folder, with a small model
+  agents accept <NAME> --by WHO --words TEXT        record a person's yes to an agent whose fence is loose
   regatta <TASK> [--candidates N] [--focus TEXT]…   several candidates for one approved task, from the same commit
+  regatta <TASK> --with AGENT[:MODEL],…             the same, with agents that the script starts itself ("last": those of last time)
+  regatta run <TASK>          start those agents, stop each at its time, take their results; ends when all are done
   regatta <status|resume|verify|cancel> <TASK>      where a run stands and the next step; check the submitted commits; stop
   regatta adopt <TASK> <C> --by WHO --words TEXT    put the chosen candidate on the task branch (safe to run again)
   regatta clean <TASK> [--yes] [--force]            list, then remove, the worktrees and branches of finished runs
@@ -4814,7 +5286,7 @@ Work
   config [key]                the merged .botsman/config.json
   json                        every task with its computed state, and the epics, as JSON
 
-check, next, show, epic, gate, conflicts, add, inbox, evidence, board and regatta status also take --json. Every JSON output carries "schema": ${FORMAT}.
+check, next, show, epic, gate, conflicts, add, inbox, evidence, board, agents and regatta status also take --json. Every JSON output carries "schema": ${FORMAT}.
 Set BOTSMAN_NO_GH=1 to skip reading pull requests from GitHub.`);
     if (cmd && !NO_PROJECT) process.exit(1);
 }

@@ -7,7 +7,8 @@ import { basename, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const SOURCE = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'botsman.mts');
-export const ENV = { ...process.env, BOTSMAN_NO_GH: '1', GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+// No test may start a real coding agent, so the script looks for them in a folder that is not there.
+export const ENV = { ...process.env, BOTSMAN_NO_GH: '1', BOTSMAN_AGENTS_PATH: '/nowhere', GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
 delete (ENV as any).LINEAR_API_KEY;
 delete (ENV as any).GITHUB_ACTIONS;
 

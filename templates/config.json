@@ -76,7 +76,10 @@
     "resources": null,
     "env": {},
     "pass_env": [],
-    "port_base": 41000
+    "port_base": 41000,
+    "agents": [],
+    "programs": {},
+    "agents_read": []
   },
   "github": { "issues": false, "label": "botsman", "epic_prefix": "epic:", "state_prefix": "state:" },
   "session_start": { "enabled": true, "github": false },

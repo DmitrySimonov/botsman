@@ -296,7 +296,7 @@ test('the evaluation follows from the checks: findings remove a candidate, a tie
   assert.match(evaluate(p, { candidates: win.candidates, outcome: 'TIE', tied: ['C01', 'C02'], why: `the same idea twice${', with small differences'.repeat(30)}, to the end` }), /TIE between C01 and C02/);
   const m = manifest(p);
   assert.deepEqual([m.status, m.outcome, m.recommended, m.tied], ['passed', 'TIE', null, ['C01', 'C02']]);
-  assert.match(p.read(`${RUN1}/report.md`), /\*\*TIE between C01 and C02\.\*\* the same idea twice.*, to the end\n[\s\S]*Model: secret-model\. Time: \d+ s\. Use: 12k tokens[\s\S]*Use: not reported by the host/);
+  assert.match(p.read(`${RUN1}/report.md`), /\*\*TIE between C01 and C02\.\*\* the same idea twice.*, to the end\n[\s\S]*Model: secret-model\. Time: \d+ s\. Use: 12k tokens[\s\S]*Use: not reported/);
   assert.match(no(p, 'adopt', 'ORD-01', 'C03', '--by', 'Dana', '--words', 'x'), /C03 failed/);
   assert.match(no(p, 'adopt', 'ORD-01', 'C01'), /choosing is up to the person/);
   p.done();
