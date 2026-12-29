@@ -20,7 +20,7 @@ const [cmd, ...argv] = process.argv.slice(2);
 const DASHES = cmd === 'regatta' ? argv.indexOf('--') : -1;
 const args = DASHES < 0 ? argv : argv.slice(0, DASHES);
 const PASSTHROUGH = DASHES < 0 ? [] : argv.slice(DASHES + 1);
-const VALUE_FLAGS = /^--(since|for|add|ruling|promote|to|staging|name|base|kind|area|size|touches|blocked-by|port|agent|prefix|depends-on|groups|modules|by|words|candidates|focus|commit|report|file|model|usage|failed|with|pick|trouble)$/;
+const VALUE_FLAGS = /^--(since|for|add|ruling|promote|to|staging|name|base|kind|area|size|touches|blocked-by|port|agent|prefix|depends-on|groups|modules|by|words|candidates|focus|commit|report|file|model|usage|failed|with|pick|trouble|problem)$/;
 const positional = args.filter((a, i) => !a.startsWith('-') && !(i > 0 && VALUE_FLAGS.test(args[i - 1])));
 const optVal = (flag: string) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
 // The version of the file formats and of the --json output. A project's config names the one it was written for.
@@ -126,6 +126,7 @@ const DEFAULT_CONFIG = {
     enabled: true,
     candidates: 3, parallel: 2, max_candidates: 5,
     timeout_s: 1800,                          // for one candidate
+    ideas_timeout_s: 1200,                    // for one agent of `regatta ideas`
     setup: '',                                // run in every fresh worktree: "npm ci"
     checks: {} as Record<string, string>,     // name → command: build, lint, typecheck
     check_timeout_s: 600,                     // for one command
@@ -2987,7 +2988,7 @@ function unfinishedGit(): string | null {
 
 // ----- a run on disk -----
 
-type RunStatus = 'pending' | 'running' | 'evaluating' | 'passed' | 'failed' | 'cancelled' | 'adopted';
+type RunStatus = 'pending' | 'running' | 'evaluating' | 'passed' | 'failed' | 'cancelled' | 'adopted' | 'done';   // done: a round of ideas
 type CandStatus = 'pending' | 'running' | 'evaluating' | 'passed' | 'failed' | 'timed_out' | 'cancelled' | 'adopted';
 interface Result { name: string; acs: number[]; pass: boolean; code: number | null; timed_out: boolean; ms: number; log: string }
 interface Cand {
@@ -3331,6 +3332,14 @@ async function checkCommit(r: Run, who: string, sha: string): Promise<{ results:
 
 const planFileOf = (t: Task) => rel(planPath(t)).split(sep).join('/');
 
+const newCand = (id: string, slot: number, branch: string, focus: string | null, crew?: Crew): Cand => ({ id, slot, branch, focus, status: 'pending', attempts: 0, turn: 0, started_at: null, deadline: null, commit: null, settled_at: null, model: null, usage: null, reasons: [], notes: [], files: [], rulings: [], late: 0, raised: false, checks: null, samples: null, agent: crew ? agentText(crew) : null, trouble: '', judged: {}, findings: [], summary: '' });
+function settingsOf(t: Task, run: string, parallel: number, timeout_s: number, guarded: string[]): Settings {
+  const R = CFG.regatta, texts = (env: Record<string, unknown> | undefined) => Object.fromEntries(Object.entries(env ?? {}).map(([k, v]) => [k, String(v)])), rs = R.resources ?? [];
+  return { parallel: rs.some(x => x.exclusive) ? 1 : parallel, timeout_s, setup: R.setup, check_timeout_s: R.check_timeout_s, samples: R.samples, protected: guarded, resources: rs.map(x => ({ ...x, env: texts(x.env) })), env: texts(R.env), pass_env: R.pass_env, port_base: R.port_base, slot_base: -1, tag: digest(`${ROOT} ${t.id} ${run}`).slice(0, 4) };
+}
+// Entries of the ledger about earlier runs would tell an agent what others tried.
+const quiet = (text: string) => text.split('\n').filter(l => !/^- \d{4}-\d\d-\d\d \d\d:\d\d · regatta r\d+/.test(l)).join('\n');
+
 async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   const R = CFG.regatta, no: string[] = [], notes: string[] = [];
   if (!R.enabled) throw new Stop('regatta is off in .botsman/config.json (regatta.enabled)');
@@ -3342,7 +3351,7 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
   if (crew.length && optVal('--candidates') && Number(optVal('--candidates')) !== n) no.push(`--with names ${n} agents and --candidates says ${optVal('--candidates')}: leave --candidates out`);
   if (n > MOST) no.push(`at most ${MOST} candidates fit in one run`);
   if (!Number.isInteger(n) || n < 2 || n > R.max_candidates) no.push(`${crew.length ? '--with must name' : '--candidates must be a number'} from 2 to ${R.max_candidates}${crew.length ? ' agents' : ''} (config regatta.max_candidates)`);
-  for (const [k, v] of Object.entries({ parallel: R.parallel, timeout_s: R.timeout_s, check_timeout_s: R.check_timeout_s, samples: R.samples, port_base: R.port_base })) if (!Number.isInteger(v) || v < 1 || v > 2e6) no.push(`config regatta.${k} must be a whole number from 1 to 2000000`);   // a longer time does not fit a timer
+  for (const [k, v] of Object.entries({ parallel: R.parallel, timeout_s: R.timeout_s, ideas_timeout_s: R.ideas_timeout_s, check_timeout_s: R.check_timeout_s, samples: R.samples, port_base: R.port_base })) if (!Number.isInteger(v) || v < 1 || v > 2e6) no.push(`config regatta.${k} must be a whole number from 1 to 2000000`);   // a longer time does not fit a timer
   const focus = args.flatMap((a, i) => (a === '--focus' ? [args[i + 1] ?? ''] : []));
   if (focus.length > n) no.push(`${focus.length} --focus for ${n} candidates`);
   const old = lastRun(t.id);
@@ -3378,23 +3387,21 @@ async function regattaStart(ctx: Ctx, t: Task): Promise<number> {
     await settle(t, old);
   }
 
-  const texts = (env: Record<string, unknown> | undefined) => Object.fromEntries(Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]));
   // A number that was never used: not here, not on a branch, and not in the ledger, which may come from another clone.
   const taken = [...runNames(t.id), ...gitDo(['for-each-ref', '--format=%(refname)', `refs/heads/regatta/${t.id}/`]).split('\n').map(x => x.split('/')[4] ?? ''), ...planOf(t).ledger.map(l => l.match(/ · regatta (r\d+)\b/)?.[1] ?? '')].map(x => Number(x.match(/^r(\d+)$/)?.[1] ?? 0));
   const name = `r${Math.max(0, ...taken) + 1}`;
   const r: Run = {
     schema: FORMAT, task: t.id, run: name, uid: digest(`${ROOT} ${t.id} ${name} ${Date.now()} ${process.pid}`).slice(0, 6), status: 'pending', outcome: null, recommended: null, tied: [], why: '',
     created_at: new Date().toISOString(), updated_at: '', branch: branch!, baseline: headOf(), versions: { plan: planVersion(t), task: taskVersion(t) }, approval: approvalOf(t).last!, host: `${process.platform} ${process.arch}, node ${process.version}`,
-    settings: { parallel: R.resources!.some(x => x.exclusive) ? 1 : R.parallel, timeout_s: R.timeout_s, setup: R.setup, check_timeout_s: R.check_timeout_s, samples: R.samples, protected: guarded, resources: R.resources!.map(x => ({ ...x, env: texts(x.env) })), env: texts(R.env), pass_env: R.pass_env, port_base: R.port_base, slot_base: -1, tag: digest(`${ROOT} ${t.id} ${name}`).slice(0, 4) },
+    settings: settingsOf(t, name, R.parallel, R.timeout_s, guarded),
     checks: spec.checks, acs: t.ac.filter(a => !a.struck).map(a => ({ n: a.n, text: a.text.replace(/\n/g, ' / '), verify: a.verify })), judge: spec.judge, metric: spec.metric, open: spec.open, fixed: spec.fixed, protect: spec.protect, plan_files: planOf(t).files, untracked: d.untracked,
     baseline_checks: null, baseline_samples: null, adoption: null, alerts: [], started: false, raised: false, logged: [],
     candidates: Array.from({ length: n }, (_, i) => {
       const id = `c${String(i + 1).padStart(2, '0')}`;
-      return { id, slot: i + 1, branch: `regatta/${t.id}/${name}/${id}`, focus: focus[i]?.trim() || null, status: 'pending', attempts: 0, turn: 0, started_at: null, deadline: null, commit: null, settled_at: null, model: null, usage: null, reasons: [], notes: [], files: [], rulings: [], late: 0, raised: false, checks: null, samples: null, agent: crew[i] ? agentText(crew[i]) : null, trouble: '', judged: {}, findings: [], summary: '' } as Cand;
+      return newCand(id, i + 1, `regatta/${t.id}/${name}/${id}`, focus[i]?.trim() || null, crew[i]);
     }),
   };
-  // The same brief and plan for everyone, frozen now. Entries about earlier runs would tell a candidate what others tried.
-  const quiet = (text: string) => text.split('\n').filter(l => !/^- \d{4}-\d\d-\d\d \d\d:\d\d · regatta r\d+/.test(l)).join('\n');
+  // The same brief and plan for everyone, frozen now.
   put(join(runDir(r), 'brief.md'), quiet(briefTask(ctx, t)));
   put(join(runDir(r), 'plan.md'), quiet(readFileSync(planPath(t), 'utf8')));
   saveRun(r);
@@ -4244,6 +4251,11 @@ function regattaClean(t: Task): number {
     for (const w of copies) if (existsSync(treeOf(r, w))) doing.push({ what: `remove ${rel(treeOf(r, w))}`, run: () => dropCopy(r, w) });
     if (existsSync(join(runDir(r), 'cache'))) doing.push({ what: `remove ${rel(join(runDir(r), 'cache'))}`, run: () => rmSync(join(runDir(r), 'cache'), { recursive: true, force: true }) });
   }
+  for (const n of ideaRounds(t.id)) {
+    const r = readRun(t.id, n);
+    if (r.status === 'running') { kept.push(`${n}, a round of ideas, is not finished: go on with it, or start another one`); continue; }
+    for (const c of r.candidates) if (existsSync(copyOf(r, c))) doing.push({ what: `remove ${rel(copyOf(r, c))}, the experiment behind ${ideaNo(c).toLowerCase()} of ${n}`, run: () => rmSync(copyOf(r, c), { recursive: true, force: true }) });
+  }
   if (!doing.length) console.log(`Nothing to clean for ${t.id}.`);
   else { console.log(yes ? 'Cleaning up:' : 'This would clean up (nothing is changed yet):'); for (const d of doing) { if (yes) d.run(); console.log(`  ${d.what}`); } }
   for (const k of kept) console.log(`  kept: ${k}`);
@@ -4269,7 +4281,7 @@ function makeCopy(r: Run, c: Cand) {
   mkdirSync(dir, { recursive: true });
   const top = gitDo(['rev-parse', '--show-toplevel']).trim();
   gitDo(['init', '-q', '-b', 'work'], dir);
-  gitDo(['fetch', '-q', '--no-tags', '--depth', '20', pathToFileURL(top).href, `refs/heads/${c.branch}`], dir);
+  gitDo(['-c', 'protocol.version=2', 'fetch', '-q', '--no-tags', '--depth', '20', pathToFileURL(top).href, r.baseline], dir);
   gitDo(['reset', '-q', '--hard', 'FETCH_HEAD'], dir);
 }
 const inCopy = (r: Run, c: Cand, a: string[], env: NodeJS.ProcessEnv = {}) => gitDo(['--git-dir', gitDo(['rev-parse', '--absolute-git-dir'], treeOf(r, c.id)).trim(), '--work-tree', copyOf(r, c), ...a], copyOf(r, c), env);
@@ -4395,18 +4407,141 @@ function reportOf(file: string, said: Said): object {
   };
 }
 
+// ----- ideas: before there is a plan -----
+// The way to solve a task is the choice that matters most, and it is made before the plan. Here several agents get the
+// problem and no solution. Each looks for a way, tries its riskiest part in a small experiment and writes one page. Nothing
+// of their code is taken: the person chooses an idea, and it goes into the plan. A round is a run like the others on disk,
+// called i1, i2, and the commands for candidates do not see it.
+
+const ideaRounds = (task: string) => (existsSync(runsDir(task)) ? readdirSync(runsDir(task)).filter(n => /^i\d+$/.test(n) && existsSync(join(runsDir(task), n, 'manifest.json'))).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))) : []);
+const lastIdeas = (task: string): Run | null => { const n = ideaRounds(task).at(-1); return n ? readRun(task, n) : null; };
+const ideasFile = (r: Run) => join(runDir(r), 'ideas.md');
+const ideaNo = (c: Cand) => `Idea ${Number(c.id.slice(1))}`;
+interface Idea { title: string; cause: string; how: string; tried: string[]; costs: string[]; risks: string[]; dropped: string[]; checks: string[] }
+
+function ideaOrder(t: Task, r: Run, c: Cand, problem: string): string {
+  const at = projectPrefix(), o = [`# Find a way · ${t.id} · ${t.title}`, ''];
+  o.push('You look for the best way to solve the problem below. You do not build it: somebody else will, after a person has compared your idea with those of others, whom you do not know. A plain idea with proof beats a clever one without. Nobody answers questions while you work.', '');
+  o.push('## How you work here', '');
+  o.push(`- You are in \`${copyOf(r, c)}\`, a copy of the repository made for you.${at ? ` The project is in \`${at}\`.` : ''} Change and break in it what you like: nothing of it is taken over. Your settings close everything around it, and there is no internet. A refusal is meant: do not look for a way around it.`);
+  o.push('- The variables of your shell point to a database, a port and a temp folder of your own where the project uses them.');
+  o.push(`- **Time:** ${r.settings.timeout_s} s from now, then you are stopped. Write \`${REPORT}\` as soon as you have a first idea, and improve it: without that file your time was for nothing.`, '');
+  o.push('## What to do', '');
+  o.push('1. Find out what really causes the problem, with numbers or a failing case, not from the names of functions.');
+  o.push('2. Think of at least three ways that differ in how they work, not in details. One of them should make the problem go away instead of making it smaller. Choose one.');
+  o.push('3. Try the part of it that is most likely to fail, in a small experiment here. Compare its answers with those of today\'s code on inputs that differ in kind: empty, broken, very large, changed while it is read. If it is slow or wrong, look for the reason before you drop the idea: it is often one line and not the way.');
+  o.push(`4. Write \`${REPORT}\` at the top of your folder. Plain words, for a person who knows the project and not your experiment:`, '');
+  o.push('```json', '{', '  "title": "<the idea in at most ten words>",', '  "cause": "<what causes the problem, and how you know>",', '  "how": "<how it works, in at most six sentences>",', '  "tried": ["<what you tried → what came out, with numbers>"],', '  "costs": ["<what gets harder, slower or bigger: code, memory, writes, upkeep>"],', '  "risks": ["<what could still go wrong, and what you did not check>"],', '  "dropped": ["<another way → why not>"],', '  "checks": ["<a test that a real implementation has to pass, also one that would catch it when it is wrong>"]', '}', '```', '');
+  o.push('---', '', '# The problem', '', ...(problem ? [problem.trim(), '', '---', ''] : []), readFileSync(join(runDir(r), 'brief.md'), 'utf8').trim(), '');
+  return o.join('\n');
+}
+function ideaOf(r: Run, c: Cand): Idea | null {
+  let x: any;
+  try { x = JSON.parse(readFileSync(join(deskOf(r, c), 'report.json'), 'utf8')); } catch { return null; }
+  const text = (v: unknown) => (typeof v === 'string' ? v.trim() : ''), texts = (v: unknown) => (Array.isArray(v) ? v.map(text).filter(Boolean) : text(v) ? [text(v)] : []);
+  return text(x?.title) && text(x?.how) ? { title: oneLine(text(x.title)), cause: text(x.cause), how: text(x.how), tried: texts(x.tried), costs: texts(x.costs), risks: texts(x.risks), dropped: texts(x.dropped), checks: texts(x.checks) } : null;
+}
+function writeIdeas(t: Task, r: Run) {
+  const o = [`# Ideas ${r.run} · ${t.id} · ${t.title}`, '', `From \`${r.baseline}\` on \`${r.branch}\`. Each agent worked alone, for at most ${r.settings.timeout_s} s. The numbers are their own: nobody has checked them yet.`, ''];
+  for (const c of r.candidates) {
+    const x = ideaOf(r, c), part = (title: string, xs: string[]) => { if (xs.length) o.push(`**${title}**`, '', ...xs.map(y => `- ${oneLine(y)}`), ''); };
+    o.push(`## ${ideaNo(c)} · ${x?.title ?? 'no idea came back'}`, '', `- ${c.model ?? c.agent}. ${c.usage ?? 'Use not reported'}. Experiment: \`${rel(copyOf(r, c))}\``, ...c.reasons.map(y => `- ${y}`), '');
+    if (!x) continue;
+    if (x.cause) o.push(`**Cause.** ${x.cause}`, '');
+    o.push(`**How it works.** ${x.how}`, '');
+    part('Tried', x.tried); part('Costs', x.costs); part('Risks', x.risks); part('Dropped on the way', x.dropped); part('Checks it asks for', x.checks);
+  }
+  put(ideasFile(r), o.join('\n').trimEnd() + '\n');
+}
+
+async function regattaIdeas(ctx: Ctx, t: Task): Promise<number> {
+  const R = CFG.regatta, old = lastIdeas(t.id), fresh = args.includes('--with');
+  if (!R.enabled) throw new Stop('regatta is off in .botsman/config.json (regatta.enabled)');
+  let r = old?.status === 'running' && !fresh ? old : null;
+  if (old && runner(old)) throw new Stop(`${old.run} of ${t.id} is at work (process ${runner(old)})`);
+  if (!r) {
+    const no: string[] = [], branch = currentBranch(), d = dirty();
+    if (!fresh) no.push(`name the agents: ${RUN} regatta ideas ${t.id} --with claude:opus,codex (${RUN} agents proposes some)`);
+    if (!branch) no.push('this checkout is on no branch');
+    for (const l of gate(ctx, 'take', t.id)) if (l.level === 'fail') no.push(l.msg);
+    if (R.resources) no.push(...resourceProblems(R.resources));
+    const file = optVal('--problem'), problem = file ? readFileSync(file, 'utf8') : '';
+    if (no.length) throw new Stop(no.map(x => `✖ ${x}`).join('\n'));
+    const crew = await lineup(optVal('--with') === 'last' ? mine().last.join(',') : optVal('--with') ?? '');
+    if (crew.length > MOST) throw new Stop(`at most ${MOST} agents fit in one round`);
+    if (d.tracked.length) console.log(`⚠ changes that are not committed, which the agents will not see: ${d.tracked.join(', ')}`);
+    await mustFitIn(crew.map(x => x.agent));
+    if (old?.status === 'running') { old.status = 'cancelled'; await endRound(old); }
+    const name = `i${Number(old?.run.slice(1) ?? 0) + 1}`;
+    r = {
+      schema: FORMAT, task: t.id, run: name, uid: digest(`${ROOT} ${t.id} ${name} ${Date.now()}`).slice(0, 6), status: 'running', outcome: null, recommended: null, tied: [], why: '', created_at: new Date().toISOString(), updated_at: '',
+      branch: branch!, baseline: headOf(), versions: { plan: '', task: taskVersion(t) }, approval: { plan: '', task: '', at: '', by: '', words: '' }, host: `${process.platform} ${process.arch}, node ${process.version}`, settings: settingsOf(t, name, crew.length, R.ideas_timeout_s, []),
+      checks: [], acs: [], judge: [], metric: null, open: [], fixed: [], protect: [], plan_files: [], untracked: [], baseline_checks: null, baseline_samples: null, adoption: null, alerts: [], started: true, raised: false, logged: [],
+      candidates: crew.map((x, i) => newCand(`c${String(i + 1).padStart(2, '0')}`, i + 1, branch!, null, x)),
+    };
+    put(join(runDir(r), 'brief.md'), quiet(briefTask(ctx, t)).replace(/^- Plan: .*\n/m, ''));
+    saveRun(r);
+    for (const c of r.candidates) put(join(runDir(r), 'candidates', `${c.id}.md`), ideaOrder(t, r, c, problem));
+    remember(m => { m.last = crew.map(agentText); });
+  }
+  const run = r, all = run.candidates.filter(c => !settled(c));
+  process.on('exit', takeLock(runnerLock(run), pid => `${run.run} is at work (process ${pid})`));
+  const crews = await lineup(all.map(c => c.agent).join(','));
+  await mustFitIn(crews.map(x => x.agent));
+  console.log(`${run.run} of ${t.id}: ${all.length} agent(s) look for a way, ${run.settings.timeout_s} s each${run.settings.parallel === 1 ? ', one after another' : ', at the same time'}`);
+  const one = async (c: Cand, crew: Crew) => {
+    let said = NO_WORDS, stopped = '';
+    do {
+      if (!existsSync(markOf(run, c.id))) makeCopy(run, c);
+      const l = laneOf(run, c);
+      try {
+        if (!existsSync(markOf(run, c.id))) { await setUp(run, l); put(markOf(run, c.id), ''); }
+        reserve(run, c.id); c.raised = true; saveRun(run);
+        await raise(run, l);
+        c.status = 'running'; c.attempts++; c.started_at = new Date().toISOString(); c.deadline = new Date(Date.now() + run.settings.timeout_s * 1000).toISOString();
+        saveRun(run);
+        ({ said, stopped } = await letWork(run, c, crew));
+      } finally { await lower(run, l); closeLane(l); c.raised = false; saveRun(run); giveBack(run, c.id); }
+      const made = join(copyOf(run, c), REPORT);
+      if (existsSync(made)) cpSync(made, join(deskOf(run, c), 'report.json'));
+    } while (said.error && !ideaOf(run, c) && c.attempts < MAX_ATTEMPTS);
+    const x = ideaOf(run, c);
+    c.status = x ? 'passed' : stopped ? 'timed_out' : 'failed'; c.settled_at = new Date().toISOString(); c.usage = said.usage || null; c.model = said.model ? `${c.agent}, ${said.model}` : c.agent;
+    if (!x) c.reasons.push(stopped ? `no idea within ${run.settings.timeout_s} s` : said.error ? `its agent ended with an error: ${oneLine(redact(run, said.error)).slice(0, 300)}` : `no readable ${REPORT}. It said: ${oneLine(said.text).slice(-300) || 'nothing'}`);
+    saveRun(run);
+    console.log(`${nowStamp().slice(11)} ${ideaNo(c)}, ${c.agent}: ${x?.title ?? c.reasons.at(-1)}${c.usage ? `. ${c.usage}` : ''}`);
+  };
+  const waiting = all.map((c, i) => ({ c, crew: crews[i] }));
+  const failed: string[] = [];
+  await Promise.all(Array.from({ length: Math.min(run.settings.parallel, waiting.length) }, async () => { for (let x = waiting.shift(); x; x = waiting.shift()) await one(x.c, x.crew).catch(e => { if (!(e instanceof Stop)) throw e; failed.push(e.message); }); }));
+  if (failed.length) { for (const m of failed) console.error(m); console.error(`\n${run.run} is not finished. Run ${RUN} regatta ideas ${t.id} again: it goes on with the agents that are left.`); return 1; }
+  run.status = 'done'; saveRun(run); await endRound(run);
+  writeIdeas(t, run);
+  const n = run.candidates.filter(c => c.status === 'passed').length;
+  console.log(`\n${n} idea(s): ${rel(ideasFile(run))}${n ? '\n\nNext:\n  put the ones that work the same way together, check what decides between the rest, and show the person at most three. Their choice goes into the plan' : ''}`);
+  return n ? 0 : 1;
+}
+// What a round that was cut off left running.
+async function endRound(r: Run) {
+  for (const c of r.candidates.filter(x => x.raised)) { stillAtWork(r, c); const l = laneOf(r, c); try { await lower(r, l); } finally { closeLane(l); } c.raised = false; giveBack(r, c.id); }
+  saveRun(r);
+}
+
 // ----- the command -----
 
-const REGATTA = ['start', 'run', 'begin', 'submit', 'exec', 'verify', 'evaluate', 'status', 'resume', 'adopt', 'cancel', 'clean'];
+const REGATTA = ['start', 'ideas', 'run', 'begin', 'submit', 'exec', 'verify', 'evaluate', 'status', 'resume', 'adopt', 'cancel', 'clean'];
 async function cmdRegatta(ctx: Ctx): Promise<number> {
   const named = REGATTA.includes(positional[0]);
   const what = named ? positional[0] : 'start', id = positional[named ? 1 : 0], who = positional[named ? 2 : 1];
   try {
     const t = mustTask(ctx, id);
-    if (!['status', 'exec', 'run'].includes(what)) lockRuns(t.id);
+    if (!['status', 'exec', 'run', 'ideas'].includes(what)) lockRuns(t.id);
+    if (what === 'ideas') return await regattaIdeas(ctx, t);
     if (what === 'start') return await regattaStart(ctx, t);
     if (what === 'clean') return regattaClean(t);
     const r = lastRun(t.id);
+    const round = what === 'status' && !r ? lastIdeas(t.id) : null;
+    if (round) { console.log(`${round.run} of ${t.id}: ${round.status === 'done' ? `the ideas are in ${rel(ideasFile(round))}` : runner(round) ? `agents look for ideas (process ${runner(round)})` : `cut off. ${RUN} regatta ideas ${t.id} goes on`}`); return 0; }
     if (!r) throw new Stop(`no Regatta for ${t.id} on this machine${planOf(t).ledger.some(l => / · regatta r\d+/.test(l)) ? ' (the ledger names one: its worktrees are where it was started)' : ''}`);
     if (!['status', 'exec', 'run'].includes(what)) await settle(t, r);
     switch (what) {
@@ -5271,6 +5406,8 @@ Work
   agents accept <NAME> --by WHO --words TEXT        record a person's yes to an agent whose fence is loose
   regatta <TASK> [--candidates N] [--focus TEXT]…   several candidates for one approved task, from the same commit
   regatta <TASK> --with AGENT[:MODEL],…             the same, with agents that the script starts itself ("last": those of last time)
+  regatta ideas <TASK> --with AGENT[:MODEL],… [--problem FILE]
+                              before there is a plan: each agent looks for a way to solve the task and tries it out
   regatta run <TASK>          start those agents, stop each at its time, take their results; ends when all are done
   regatta <status|resume|verify|cancel> <TASK>      where a run stands and the next step; check the submitted commits; stop
   regatta adopt <TASK> <C> --by WHO --words TEXT    put the chosen candidate on the task branch (safe to run again)

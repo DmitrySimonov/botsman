@@ -68,6 +68,7 @@
     "parallel": 2,
     "max_candidates": 5,
     "timeout_s": 1800,
+    "ideas_timeout_s": 1200,
     "setup": "",
     "checks": {},
     "check_timeout_s": 600,
