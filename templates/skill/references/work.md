@@ -18,7 +18,7 @@ For several related tasks in one epic, use [breakdown --more](breakdown.md#addin
 
 ## next [area]
 
-Run `botsman next [area]` and present the result. Do not re-rank by hand. When it lists **idle claims**, name them and their holders: the person decides whether to ask the holder or take one over. For each suggested task add one line on what it is, from its file. If nothing is ready, say what is one step away and which decisions or questions hold the most work, and who has to answer them.
+Run `botsman next [area]` and present the result. Do not re-rank by hand. When it lists **idle claims**, name them and their holders: the person decides whether to ask the holder or take one over. For each suggested task add one line on what it is, from its file. If nothing is ready, say why in one sentence, what is one step away, and which decisions or questions hold the most work and who has to answer them. Then give the steps under "What to do now" and offer to start the first one the person can do. In a project with no epics or no tasks that is `/botsman intake`, `discover`, `discuss` or `breakdown`, not `next` again.
 
 ## take <TASK>
 

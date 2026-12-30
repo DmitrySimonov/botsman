@@ -32,7 +32,7 @@ In Codex, read `/botsman` as `$botsman`.
 |---|---|
 | `init` | Set botsman up in a project |
 | `check [--coverage] [--staging [KEY]]` | Format, links, cycles, criteria rules, contracts, gates on started and finished tasks |
-| `next [area]` · `show <TASK>` · `epic [EPIC]` | What to take and which claims are idle, what a task needs and its lane, where an epic stands |
+| `next [area]` · `show <TASK>` · `epic [EPIC]` | What to take and which claims are idle (and, when nothing is ready, what is in the way and the command for it), what a task needs and its lane, where an epic stands |
 | `intake [--scaffold] [--architecture]` | Where the project stands before its first epic: the requirements document and its empty sections, open points, criteria, modules, and the next step. `--scaffold` creates the documents from their templates. |
 | `epic add "Title" [--prefix] [--depends-on] [--groups] [--modules]` | One new epic from the template, with the next free epic ID and its own task prefix |
 | `criteria [add "Group" "Text"…]` | Lists the requirement criteria, or adds some to a group with the next free IDs |

@@ -1167,8 +1167,86 @@ function holderLine(ctx: Ctx, id: string, size: number): string {
   return `${id}  ${d?.title ?? q?.title ?? ''}  [${d ? d.kind + ', ' + d.status : 'question, ask ' + q?.ask}] — holds ${size} task(s)${by.length ? ' · settled by ' + by.join(', ') : answeredBy(d?.kind) ? ` · ${answeredBy(d?.kind)} to answer` : ''}`;
 }
 
+// ---------- the way on: no answer is a dead end ----------
+
+// The sections of an epic a breakdown cannot do without. "blank" still has the text of the template, or none; "missing"
+// has no such heading, which a project with epics of its own shape may want.
+function epicGaps(e: Epic): { blank: string[]; missing: string[] } {
+  const file = join(DELIVERY, '_templates', 'epic.md');
+  const tpl = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  const blank: string[] = [], missing: string[] = [];
+  for (const name of ['Goal', 'Scope', 'Exit criteria']) {
+    const text = section(e.body, name);
+    if (text === null) { if (name !== 'Scope') missing.push(name); }
+    else if (!text || text === section(tpl, name)) blank.push(name);
+  }
+  return { blank, missing };
+}
+
+// What to do when no task can be taken: each line says what is in the way and names the command that moves it.
+function wayOn(ctx: Ctx, area?: string): string[] {
+  if (!ctx.epics.size) return [intakeData(ctx).next];
+  const out: string[] = [];
+  const some = (ids: string[], n = 3) => ids.slice(0, n).join(', ') + (ids.length > n ? ` and ${ids.length - n} more` : '');
+  const tasks = [...ctx.tasks.values()];
+  const inPhase = (p: State['phase']) => tasks.filter(t => ctx.states.get(t.id)!.phase === p && (!area || t.area === area)).map(t => t.id);
+  if (area) {
+    const others = rank(ctx).ready;
+    if (!AREAS.includes(area)) out.push(`"${area}" is not an area of this project (${AREAS.join(', ')}).`);
+    else if (!tasks.some(t => t.area === area)) out.push(`No task has the area ${area}.`);
+    if (others.length) out.push(`${others.length} task(s) are ready in other areas (${[...new Set(others.map(r => ctx.tasks.get(r.id)!.area))].join(', ')}): /botsman next`);
+  }
+  const staged = stageKeys();
+  if (staged.length) out.push(`A breakdown is staged and waits for a yes: ${some(staged)}. Look at it with botsman stage-list, then botsman stage-apply ${staged[0]}`);
+  const merged = tasks.filter(t => t.status === 'todo' && ctx.merged.has(t.id) && !ctx.states.get(t.id)!.work).map(t => t.id);
+  if (merged.length) out.push(`Merged but not marked done: ${some(merged)}. Finish with /botsman done ${merged[0]}`);
+  const review = inPhase('review'), progress = inPhase('progress');
+  if (review.length) out.push(`Waiting for review: ${some(review)}. Get the pull request reviewed and merged, then /botsman done ${review[0]}`);
+  if (progress.length) out.push(`Already started: ${some(progress)}. Whoever holds it goes on with /botsman build ${progress[0]}`);
+  for (const [id, held] of holders(ctx, area).slice(0, 3)) {
+    const by = tasks.filter(t => t.settles.includes(id) && open(t)).map(t => t.id);
+    if (ctx.questions.has(id)) out.push(`${id} has no answer and holds ${held.size} task(s), ask ${ctx.questions.get(id)!.ask || 'the team'}: /botsman answer ${id}`);
+    else out.push(`${id} is not decided and holds ${held.size} task(s)${by.length ? `; ${some(by)} settles it` : ''}: /botsman decide ${id}`);
+  }
+  const stale = tasks.filter(t => (!area || t.area === area) && ctx.states.get(t.id)!.phase === 'waiting' && ctx.states.get(t.id)!.stale.length);
+  if (stale.length) out.push(`A decision changed under ${some(stale.map(t => t.id))}: bring ${stale[0].id} in line with ${some(ctx.states.get(stale[0].id)!.stale)}, then set its decisions_synced (botsman show ${stale[0].id})`);
+  // Epics with no tasks yet, only those of the first wave: the others are planned after them.
+  const waves = epicWaves(ctx);
+  const first = [...ctx.epics.values()].filter(e => waves.get(e.id) === 1 && !isLooseEpic(e.id) && !staged.includes(e.id));
+  const blank = first.filter(e => epicGaps(e).blank.length);
+  const filled = first.filter(e => !blank.includes(e));
+  const undiscussed = filled.filter(e => CFG.gates.discuss && !e.discussed), planned = filled.filter(e => !undiscussed.includes(e));
+  for (const e of blank.slice(0, 3)) out.push(`${e.id} is not filled in (${epicGaps(e).blank.join(', ')}): write it in ${rel(e.file)}, then /botsman discuss ${e.id}`);
+  if (undiscussed.length) out.push(`No tasks yet and not discussed: ${some(undiscussed.map(e => e.id))}. Start with /botsman discuss ${undiscussed[0].id}`);
+  if (planned.length) out.push(`Discussed but with no tasks yet: ${some(planned.map(e => e.id))}. Split it with /botsman breakdown ${planned[0].id}`);
+  if (CFG.gates.epic_verification) {
+    const over = [...ctx.epics.values()].filter(e => { const c = epicCounts(ctx, e); return c.total && c.done === c.total && !e.verified && !isLooseEpic(e.id); }).map(e => e.id);
+    if (over.length) out.push(`Every task is done, but the epic is not verified: ${some(over)}. Run /botsman verify ${over[0]}`);
+  }
+  const loose = intakeData(ctx).criteria.groups.filter(g => !g.epics.length).map(g => `${g.group} ${g.title}`);
+  if (loose.length) out.push(`Criteria with no epic: ${some(loose)}. Find their epics with /botsman discover`);
+  if (out.length) return out;
+  if (inPhase('waiting').length) return [`Every open task waits on another one, and none of those can start: botsman check looks for a circle, botsman show ${inPhase('waiting')[0]} says what it waits on`];
+  return ['Nothing is left to do in this plan. New work: /botsman add for one task, /botsman epic add for a new goal, /botsman intake when the requirements grew'];
+}
+
+function unknownEpic(ctx: Ctx, id: string | undefined): string {
+  const what = id ? `unknown epic ${id}` : 'name an epic';
+  if (!ctx.epics.size) return `${what}: there are no epics yet. ${wayOn(ctx)[0]}`;
+  return `${what}. The epics are ${[...ctx.epics.keys()].join(', ')} (botsman epic). A new one: /botsman epic add "Title"`;
+}
+function unknownTask(ctx: Ctx, id: string | undefined): string {
+  const what = id ? `unknown task ${id}` : 'name a task, for example ABC-07';
+  if (id && ctx.epics.has(id)) return `${what}: ${id} is an epic. Its tasks: botsman epic ${id}`;
+  const away = branchOnly(ctx).find(b => b.id === id);
+  if (away) return `${what}: it exists only on the branch ${away.ref}, not in this checkout`;
+  if (!ctx.tasks.size) return `${what}: there are no tasks yet. ${wayOn(ctx)[0]}`;
+  return `${what}. botsman next lists what can be taken, botsman epic <EPIC> the tasks of an epic`;
+}
+
 function cmdNext(ctx: Ctx, area?: string, limit = 5) {
   const { ready, inFlight } = rank(ctx, area);
+  const way = ready.length ? [] : wayOn(ctx, area);
   const out: string[] = [];
   const near = [...ctx.states].filter(([id, s]) => s.phase === 'waiting' && (!area || ctx.tasks.get(id)!.area === area) && s.blockers.length + s.decisionsOpen.length + s.questionsOpen.length + s.stale.length === 1)
     .sort((a, b) => (ctx.chain.get(b[0])! - ctx.chain.get(a[0])!)).slice(0, limit);
@@ -1183,6 +1261,7 @@ function cmdNext(ctx: Ctx, area?: string, limit = 5) {
       holders: top.map(([id, set]) => ({ id, title: ctx.decisions.get(id)?.title ?? ctx.questions.get(id)?.title ?? '', type: ctx.decisions.has(id) ? 'decision' : 'question', holds: [...set].sort() })),
       idle_claims: idle.map(([id]) => id),
       branch_only: branchOnly(ctx),
+      way_on: way,
     });
     return;
   }
@@ -1216,6 +1295,7 @@ function cmdNext(ctx: Ctx, area?: string, limit = 5) {
     out.push('', `Idle claims (${CFG.claims.stale_days}+ days without a commit or pull request activity): ask the holder, then take over with /botsman take <TASK> --take-over`);
     for (const [id, s] of idle) out.push('  ' + idleLine(ctx, id, s));
   }
+  if (way.length) out.push('', 'What to do now:', ...way.map(w => `  → ${w}`));
   console.log(out.join('\n'));
 }
 
@@ -1319,11 +1399,12 @@ function cmdEpic(ctx: Ctx, id?: string) {
   if (JSON_OUT) {
     const wv0 = epicWaves(ctx);
     const one = (e: Epic) => { const c = epicCounts(ctx, e); return { id: e.id, title: e.title, prefix: e.prefix, file: rel(e.file), depends_on: e.dependsOn, modules: e.modules, discussed: e.discussed, verified: e.verified, breakdown_wave: wv0.get(e.id) ?? 0, counts: { total: c.total, done: c.done, ready: c.ready, in_flight: c.flight, waiting: c.waiting }, tasks: c.ts.map(t => t.id) }; };
-    if (id && !ctx.epics.has(id)) { console.error(`unknown epic ${id}`); process.exit(1); }
+    if (id && !ctx.epics.has(id)) { console.error(unknownEpic(ctx, id)); process.exit(1); }
     emit('epic', id ? { epic: one(ctx.epics.get(id)!), tasks: one(ctx.epics.get(id)!).tasks.map(t => taskJson(ctx, ctx.tasks.get(t)!)) } : { epics: [...ctx.epics.values()].map(one) });
     return;
   }
   if (!id) {
+    if (!ctx.epics.size) { console.log(`No epics yet. ${wayOn(ctx)[0]}`); return; }
     const wv = epicWaves(ctx);
     L.push('Epic   Tasks (done/all)  Ready  In flight  Waiting  Discussed   Verified    Title');
     for (const e of ctx.epics.values()) {
@@ -1343,7 +1424,7 @@ function cmdEpic(ctx: Ctx, id?: string) {
     return;
   }
   const e = ctx.epics.get(id);
-  if (!e) { console.error(`unknown epic ${id}`); process.exit(1); }
+  if (!e) { console.error(unknownEpic(ctx, id)); process.exit(1); }
   const c = epicCounts(ctx, e);
   L.push(`${e.id} · ${e.title}  (${rel(e.file)})`);
   L.push(`prefix ${e.prefix} · modules ${e.modules.join(', ') || '—'} · depends on ${e.dependsOn.join(', ') || '—'} · ${REQ} groups ${e.groups.join(', ') || '—'}`);
@@ -1383,7 +1464,14 @@ function gate(ctx: Ctx, stage: string, id: string): GateLine[] {
 
   if (stage === 'breakdown') {
     const e = ctx.epics.get(id);
-    if (!e) { fail(`unknown epic ${id}`); return out; }
+    if (!e) { fail(unknownEpic(ctx, id)); return out; }
+    const existing = [...ctx.tasks.values()].filter(t => t.epic === id).length;
+    const gaps = epicGaps(e);
+    if (!isLooseEpic(e.id)) {
+      if (gaps.blank.length) (existing ? note : fail)(`not filled in: ${gaps.blank.join(', ')} in ${rel(e.file)}. A planner would have to guess: write it with the person first`);
+      if (gaps.missing.length) note(`no section ${gaps.missing.map(x => `"## ${x}"`).join(', ')} in ${rel(e.file)}: make sure the epic says it somewhere`);
+      if (!ctx.criteria.size) note(`no requirement criteria in ${cleanPath(CFG.paths.criteria)}: the AC can trace only to decisions or to "own". /botsman intake writes them`);
+    }
     if (!CFG.gates.discuss) off('discuss');
     else if (isLooseEpic(e.id)) note('tasks are added to this epic one at a time: it needs no discussion');
     else if (!e.discussed) fail(`not discussed: run /botsman discuss ${id} first (gray areas answered, then "discussed: <date>" in EPIC.md)`);
@@ -1391,13 +1479,13 @@ function gate(ctx: Ctx, stage: string, id: string): GateLine[] {
     const notBroken = e.dependsOn.filter(d => ![...ctx.tasks.values()].some(t => t.epic === d));
     if (notBroken.length) note(`depends on ${notBroken.join(', ')}: no tasks there yet, so consumes and blocked_by cannot point at them (plan this epic in a later wave, or link later)`);
     else ok('every epic it depends on has tasks');
-    const existing = [...ctx.tasks.values()].filter(t => t.epic === id).length;
     if (existing) note(`${existing} task(s) already exist: breakdown adds to them, never renumbers`);
     return out;
   }
 
   const t = ctx.tasks.get(id);
-  if (!t) { fail(`unknown task ${id}`); return out; }
+  if (!['take', 'plan', 'done'].includes(stage)) { fail(`unknown gate "${stage}": use breakdown, take, plan or done`); return out; }
+  if (!t) { fail(unknownTask(ctx, id)); return out; }
   const s = ctx.states.get(id)!;
   check(ctx);
   const mine = problems.filter(p => p.where === rel(t.file));
@@ -1467,7 +1555,6 @@ function gate(ctx: Ctx, stage: string, id: string): GateLine[] {
     if (t.contract === 'pending') note('contract is pending: set "contract: merged" once the contract is on the base branch');
     return out;
   }
-  fail(`unknown gate "${stage}": use breakdown, take, plan or done`);
   return out;
 }
 
@@ -1484,7 +1571,7 @@ function cmdGate(ctx: Ctx, stage: string, id: string): number {
     console.log(`${l.level === 'ok' ? '✓' : l.level === 'fail' ? '✖' : '⚠'} ${l.msg}`);
   }
   const failed = lines.some(l => l.level === 'fail');
-  console.log(`\ngate ${stage} ${id}: ${failed ? 'FAIL' : 'PASS'}`);
+  console.log(`\ngate ${stage}${id ? ' ' + id : ''}: ${failed ? 'FAIL' : 'PASS'}`);
   return failed ? 1 : 0;
 }
 
@@ -1976,7 +2063,7 @@ function cmdAdd(): number {
   const epicId = named ? positional[0] : CFG.ids.backlog_epic;
   const title = positional.slice(named ? 1 : 0).join(' ').trim();
   if (!title) { console.error(usage); return 1; }
-  if (!epicId) { console.error(`Name an epic (${[...epics.keys()].join(', ') || 'none yet'}), or set ids.backlog_epic in .botsman/config.json to the epic that holds one-off tasks.\n${usage}`); return 1; }
+  if (!epicId) { console.error(`${epics.size ? `Name an epic (${[...epics.keys()].join(', ')})` : `There are no epics yet. Make one for one-off tasks: ${RUN} epic add "Backlog"`}, ${epics.size ? 'or' : 'and'} set ids.backlog_epic in .botsman/config.json to the epic that holds one-off tasks.\n${usage}`); return 1; }
   const epic = epics.get(epicId);
   if (!epic) { console.error(`unknown epic ${epicId} (config ids.backlog_epic)`); return 1; }
   const kind = optVal('--kind') ?? 'code', area = optVal('--area') ?? AREAS[0], size = optVal('--size') ?? (epicId === CFG.ids.backlog_epic ? 'small' : 'standard');
@@ -2375,6 +2462,7 @@ function cmdSessionStart() {
     if (!ctx.epics.size) L.push(`No epics yet. ${intakeData(ctx).next}`);
     const { ready, inFlight } = rank(ctx);
     L.push(`In flight (local branches): ${inFlight.join(', ') || 'nothing'}. Ready: ${ready.length}${ready.length ? ' (best: ' + ready.slice(0, 3).map(r => r.id).join(', ') + ')' : ''}.`);
+    if (!ready.length && ctx.epics.size) L.push(`What to do now: ${wayOn(ctx)[0].replace(/\.$/, '')}.`);
     const top = holders(ctx).slice(0, 2);
     if (top.length) L.push(`Holding the most work: ${top.map(([id, set]) => `${id} (${set.size})`).join(', ')}.`);
     const idle = idleClaims(ctx);
@@ -5528,7 +5616,7 @@ function printProblems(): number {
 
 function mustTask(ctx: Ctx, id: string | undefined): Task {
   const t = id ? ctx.tasks.get(id) : undefined;
-  if (!t) { console.error(id ? `unknown task ${id}` : 'name a task, for example ABC-07'); process.exit(1); }
+  if (!t) { console.error(unknownTask(ctx, id)); process.exit(1); }
   return t;
 }
 
@@ -5563,6 +5651,7 @@ switch (cmd) {
     const ctx = load();
     const id = positional[0];
     if (id && ctx.epics.has(id)) console.log('wrote', rel(writeWork(id, 'brief.md', briefEpic(ctx, ctx.epics.get(id)!))));
+    else if (!id || (!ctx.tasks.has(id) && !TASK_RE.test(id))) { console.error(unknownEpic(ctx, id)); process.exit(1); }
     else { const t = mustTask(ctx, id); console.log('wrote', rel(writeWork(t.id, 'brief.md', briefTask(ctx, t)))); }
     break;
   }

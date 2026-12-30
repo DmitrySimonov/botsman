@@ -709,3 +709,68 @@ test('init --agent codex installs the skill, TOML roles, the hook and AGENTS.md;
   assert.match(p.source('init', '--agent', 'cursor').err, /--agent must be claude, codex or both/);
   p.done();
 });
+
+test('no dead ends: every refusal says what is missing and what to run', () => {
+  const p = new Project(['--name', 'Shop']);
+  const now = () => p.run('next').out.split('What to do now:')[1] ?? '';
+  const epicFile = 'docs/delivery/epics/E01-orders/EPIC.md';
+
+  // an empty project
+  for (const a of [['gate', 'breakdown', 'E01'], ['gate', 'breakdown'], ['gate', 'take', 'ORD-01'], ['epic', 'E01'], ['brief', 'E01'], ['show', 'ORD-01']]) {
+    const r = p.run(...a);
+    assert.equal(r.code, 1, a.join(' '));
+    assert.match(r.out + r.err, /there are no (epics|tasks) yet\. Nothing is written down about what to build: \/botsman intake/, a.join(' '));
+    assert.doesNotMatch(r.out + r.err, /undefined/);
+  }
+  assert.match(p.run('epic').out, /^No epics yet\. Nothing is written down/);
+  assert.match(now(), /→ Nothing is written down about what to build: \/botsman intake/);
+  assert.match(p.run('add', 'Fix it').err, /There are no epics yet[^\n]*epic add "Backlog"/);
+  assert.match(p.run('gate', 'nope', 'E01').out, /unknown gate "nope"/);
+
+  // an epic nobody filled in, then one that is not discussed, then one without tasks
+  assert.equal(p.run('epic', 'add', 'Orders').code, 0);
+  assert.match(now(), /E01 is not filled in \(Goal, Scope, Exit criteria\): write it in docs\/delivery\/epics\/E01-orders\/EPIC\.md, then \/botsman discuss E01/);
+  assert.match(p.run('session-start').out, /What to do now: E01 is not filled in/);
+  const blank = p.run('gate', 'breakdown', 'E01');
+  assert.equal(blank.code, 1);
+  assert.match(blank.out, /✖ not filled in: Goal, Scope, Exit criteria[\s\S]*⚠ no requirement criteria[\s\S]*✖ not discussed/);
+  assert.match(p.run('gate', 'breakdown', 'E07').out, /unknown epic E07\. The epics are E01/);
+  assert.match(p.run('show', 'E01').err, /E01 is an epic/);
+  p.write(epicFile, EPIC.replace('discussed: 2026-01-10', 'discussed: null'));
+  assert.match(now(), /not discussed: E01\. Start with \/botsman discuss E01/);
+  p.write(epicFile, EPIC);
+  assert.match(now(), /Discussed but with no tasks yet: E01\. Split it with \/botsman breakdown E01/);
+  assert.match(p.run('gate', 'breakdown', 'E01').out, /gate breakdown E01: PASS/);
+  assert.match(p.run('show', 'ORD-01').err, /no tasks yet\. Discussed but/);
+  p.done();
+});
+
+test('next says what holds the work when nothing is ready', () => {
+  const p = shop();
+  const now = (...a: string[]) => p.run('next', ...a).out.split('What to do now:')[1] ?? '';
+  assert.equal(now(), '');
+  assert.deepEqual(JSON.parse(p.run('next', '--json').out).way_on, []);
+  assert.match(now('frontend'), /No task has the area frontend\.\n[^\n]*1 task\(s\) are ready in other areas \(backend\): \/botsman next/);
+  assert.match(now('nowhere'), /"nowhere" is not an area of this project/);
+
+  const first = 'docs/delivery/epics/E01-orders/ORD-01-place-order.md', second = 'docs/delivery/epics/E01-orders/ORD-02-cancel-order.md';
+  const todo = p.read(first);
+  p.write('docs/decisions/engineering/ADR-002-queue.md', DECISION.replace(/ADR-001/g, 'ADR-002').replace('status: decided', 'status: open'));
+  p.write(first, todo.replace('owner: null', 'owner: null\nwaits_on: [ADR-002]'));
+  assert.match(now(), /ADR-002 is not decided and holds 2 task\(s\): \/botsman decide ADR-002/);
+  assert.match(JSON.parse(p.run('next', '--json').out).way_on[0], /ADR-002 is not decided/);
+
+  p.write(first, todo.replace('owner: null', 'owner: null\nblocked_by: [ORD-02]'));
+  assert.match(now(), /Every open task waits on another one/);
+
+  p.write(first, todo);
+  p.git('branch', 'task/ORD-01-place-order');
+  assert.match(now(), /Already started: ORD-01\./);
+  p.git('branch', '-D', 'task/ORD-01-place-order');
+
+  for (const f of [first, second]) p.write(f, p.read(f).replace('status: todo', 'status: done'));
+  assert.match(now(), /the epic is not verified: E01\. Run \/botsman verify E01/);
+  p.write('docs/delivery/epics/E01-orders/EPIC.md', EPIC.replace('verified: null', 'verified: 2026-02-01'));
+  assert.match(now(), /Nothing is left to do in this plan\. New work: \/botsman add/);
+  p.done();
+});
