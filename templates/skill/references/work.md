@@ -22,6 +22,24 @@ Run `botsman next [area]` and present the result. Do not re-rank by hand. When i
 
 ## take <TASK>
 
+**Step labels.** Title: `Taking <TASK>`
+
+- Check that the task can be taken
+- Check the task and its decisions
+- Claim the task
+- Write the plan
+- Check the plan and show it for approval
+
+In [the short lane](#the-short-lane) these replace the last two:
+
+- Write the code, test first
+- Review and fixes (leave it out when `botsman config small.min_reviews` is 0)
+- Final checks and handoff
+
+With `--take-over`, the first two are `Check that the task can be taken over` and `Read the plan, its ledger and the diff`.
+
+**Steps.**
+
 1. **Gate.** `botsman gate take <TASK>`. On FAIL, stop and say what blocks it, unless the person says to go ahead anyway. `botsman show <TASK>` prints the task's **lane**: whether it needs a plan and how many review rounds a build needs. Before editing, use the assigned `task/<ID>-<slug>` branch or create it from the current base in the agreed checkout.
 2. **Definition of Ready** (`docs/delivery/README.md`). Fix what you can in the task file: missing trace or verify on an AC, vague wording, missing `touches`.
 3. **Decisions.** `botsman show <TASK>` lists them in three tiers. Read the file of every **Must apply** decision and answer each one in **Decisions applied**: what it means for this task, or "does not apply" and why. Read **Also in scope** ones only where the task touches them. Check the requirements and AC against the decisions and fix conflicts. Set `decisions_synced` to today. If a decision looks wrong for this task, raise it; do not work around it.
@@ -61,6 +79,14 @@ For a task with `size: small` (config `small`). The claim, the decisions step an
 - **New work is a new task**, never a silent extension of this one.
 
 ## done <TASK>
+
+**Step labels.** Title: `Finishing <TASK>`
+
+- Collect evidence for each criterion
+- Check that the task can be closed
+- Check the docs and the Definition of Done
+- Mark the task as done
+- Hand off and show what is next
 
 For an agent build, check the ledger against [build.md](build.md) before finishing. Resume missing reviews or fixes first, even if `botsman gate done` already passes.
 

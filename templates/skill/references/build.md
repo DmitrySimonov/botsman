@@ -2,6 +2,18 @@
 
 Build a taken task with agents: an implementer writes the code from the plan, a reviewer checks it, and you (the orchestrator) run the loop, keep the ledger and talk to the person. You do not write product code yourself here. Your context stays small, and each agent starts fresh from files.
 
+## Step labels
+
+Title: `Building <TASK>`
+
+1. Check the plan and write the brief
+2. Write the code from the plan
+3. Review 1 and fixes
+4. Review 2 and fixes
+5. Final checks and handoff
+
+One review line for each round this task needs (the lane line of `botsman show`). When another round turns out to be necessary, add its line: `Review 3 and fixes`. After a resume, show the steps the ledger proves as finished.
+
 ## Before the loop
 
 0. `botsman show <TASK>`, line **lane**. A task with no plan (`size: small`) is not built with a pod: follow [the short lane](work.md#the-short-lane), unless the person asks for a full build, in which case write and approve a plan first.

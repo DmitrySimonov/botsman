@@ -91,5 +91,6 @@ These hold in every command. A person can lift one for one step by saying so in 
 - **Show before you write.** For intake, discover, discuss, breakdown, decide and sync: show the plan of changes (files, IDs, links) and wait for a yes. For take and done: act, then report. For build: the plan needs a yes; after that the loop runs on its own until it is done or blocked.
 - **Agents start cold.** Dispatch from the brief and the role file in `.claude/agents/`. Follow [orchestration.md](references/orchestration.md) for role selection, models and write access.
 - **English** in every file you write. Answer the person in the language they use.
+- **Step labels.** When the app shows the person a list of steps, `build`, `take` and `done` use the labels in their reference file, so that every run looks the same: the same steps in the same order, translated into the person's language. Leave out a step this task does not have, and add one only for something the person asked for on top. If a list with other words is already up, replace it. When one command runs inside another, keep the list of the outer one. A step is finished when its work is, not before.
 - **One task, one branch, one PR, one person.** Branch name `task/<ID>-<slug>` (prefix from `botsman config git.branch_prefix`).
 - After writing files, run `botsman check`. Report errors you could not fix.
