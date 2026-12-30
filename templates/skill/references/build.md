@@ -18,7 +18,7 @@ One review line for each round this task needs (the lane line of `botsman show`)
 
 0. `botsman show <TASK>`, line **lane**. A task with no plan (`size: small`) is not built with a pod: follow [the short lane](work.md#the-short-lane), unless the person asks for a full build, in which case write and approve a plan first.
 1. Follow [orchestration.md](orchestration.md) for checkout, permissions and dispatch. A new task needs its branch and initial draft claim through [work.md](work.md). For follow-up on an existing open PR, preserve its current state.
-2. `botsman gate plan <TASK>` passes and the person approved the plan. Iron law 2: no plan, no build.
+2. `botsman gate plan <TASK>` passes and the person approved the plan. The gate names who approved this version, and warns when the plan or the task changed since: then show the change and ask again. Iron law 2: no plan, no build.
 3. `botsman brief <TASK>` writes `.botsman/work/<TASK>/brief.md`.
 4. `botsman config build` and `botsman config models`: the review rounds, the fix attempts, and the model for each role.
 5. `botsman ledger <TASK> --add "orchestrator · build started"`.
@@ -30,6 +30,8 @@ One review line for each round this task needs (the lane line of `botsman show`)
 Inline is faster and cheaper when the plan is clear and the session still has room. Use the pod when the session is already long, the task is large, or several tasks are built at once.
 
 In inline mode you are the implementer: follow every rule of [the implementer role](../../../../.claude/agents/botsman-implementer.md) yourself (test first, the plan is the scope, one commit per step, a ledger entry per step, rulings, the refactor pass, evidence from commands you ran). Record `orchestrator · inline build` in the ledger. Nothing else changes: the reviewers are still fresh agents that did not write the code, the round minimum and the caps hold, and a finding is fixed with a test, then reviewed again. If the context runs low mid-build, record the step in the ledger and hand the remaining steps to a `botsman-implementer`.
+
+When a task has several reasonable solutions and the person wants to compare them, [regatta.md](regatta.md) replaces the implement and refactor steps below. Everything from **Review** on is the same.
 
 ## The loop
 

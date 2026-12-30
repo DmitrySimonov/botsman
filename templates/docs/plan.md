@@ -25,5 +25,18 @@ Each step is one commit, a few minutes of work. The heading names the AC it prov
 ## Risks
 - What could make a step not fit the code, and what to do then.
 
+<!-- Only for /botsman regatta, where several agents build this plan and the results are compared. Delete it otherwise.
+## Regatta
+- **Open:** what the candidates decide
+- **Fixed:** what nobody may change · held by `path/to/existing.test.ts`
+- **Fixed:** a rule no command can check · held by the evaluator
+- **Test:** `path/to/shared.test.ts` · AC1 · baseline fails: "part of the message"
+- **Test:** `path/to/existing.test.ts` · baseline passes
+- **Hidden:** more-orders · `npm test path/to/more.test.ts` · AC1 · baseline passes
+- **Compare:** answers · `a command that prints answers for fixed inputs`
+- **Judge:** AC2 · what the evaluator looks at
+- **Metric:** p95 latency · ms · lower is better · matters from 10% · `a command whose last line is the number`
+-->
+
 ## Ledger
 Written during the build with `botsman ledger XXX-00 --add …` and `--ruling …`. A ruling is a judgment call the plan did not settle; an architectural one becomes a decision before done.

@@ -1,6 +1,6 @@
 {
   "name": "botsman",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A plan-ahead backlog for teams using Claude Code: tasks and decisions as Markdown in the repo, computed states, gates, agent builds. One script, no dependencies.",
   "license": "MIT",
   "author": "Dmitry Simonov",

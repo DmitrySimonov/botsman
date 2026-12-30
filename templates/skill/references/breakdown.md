@@ -8,9 +8,17 @@ Split epics into tasks with links, contracts and acceptance criteria. One epic i
 - `breakdown E05 --more "what to add"`: the epic already has tasks and gets more ([below](#adding-to-an-epic-that-has-tasks)). `breakdown` on an epic with tasks and no `--more` means the same thing: ask what is to be added.
 - `breakdown --wave`: run `botsman epic`. Take the lowest breakdown wave. An epic is planned after the epics it depends on, so its tasks can link to theirs. Plan at most `botsman config breakdown.parallel` epics at once.
 
+When there is nothing to break down, stop here, say why, and offer the next command:
+
+- **No epics yet**: `botsman epic` names the step that comes first, `/botsman intake` when nothing is written down, `/botsman discover` when the requirements are ready.
+- **An unknown epic**: show the ones there are. A new goal is `/botsman epic add`.
+- **`--wave` and every epic has tasks**: say so, and go on with `botsman next`. More work for an epic is `--more`.
+
 ## 2. Gate
 
-For each epic run `botsman gate breakdown <EPIC>`. A FAIL on the discussion means `/botsman discuss <EPIC>` first ([discuss.md](discuss.md)). A warning that an upstream epic has no tasks yet means this epic's `consumes` will stay unresolved: say so, and plan it anyway only if the person agrees.
+For each epic run `botsman gate breakdown <EPIC>`. A FAIL on the discussion means `/botsman discuss <EPIC>` first ([discuss.md](discuss.md)). A FAIL on "not filled in" means the epic says too little to cut tasks from: name the empty sections, ask the person for them, write them, then discuss.
+
+The gate sees empty sections, not thin ones. Read the epic yourself before you start a planner. When the goal could mean two different products, when no exit criterion can be checked, or when its criteria groups are missing, list what is unclear and offer the command that settles it: `/botsman discuss` for a gray area, `/botsman intake` for a requirement, `/botsman ask` for a question someone else has to answer. A warning that an upstream epic has no tasks yet means this epic's `consumes` will stay unresolved: say so, and plan it anyway only if the person agrees.
 
 ## 3. Brief and dispatch
 

@@ -126,6 +126,8 @@ Every `code`, `infra`, `test` and `ops` task of `size: standard` gets a plan bef
 
 - `files` lists every file it creates or changes. `botsman conflicts` compares it with the plans, branch diffs and PRs of work in flight, so two people learn they share a file before they both change it.
 - Steps are small and test first. Each step heading names the AC it proves (`### Step 2 · AC1, AC3 · …`); every AC is in some step.
+- A committed plan is not an approved one. `botsman approve <ID> --by … --words …` writes the person's yes into the ledger, with a hash of the plan and of the task text. The hash leaves out what a build writes by itself (ledger entries, ticks, evidence, status, owner, contract, `decisions_synced`, log). After any other change the yes no longer counts, and `gate plan` says so.
+- `## Regatta`, optional, says how several candidates for this task are compared: what is open and fixed, the shared tests with what they do on the baseline, what the evaluator judges, a metric. The lines are described in the [regatta guide](../../.claude/skills/botsman/references/regatta.md).
 - `## Ledger` records the build: one line per event (`botsman ledger <ID> --add …`) and **rulings**, the judgment calls the plan did not settle (`--ruling …`). A ruling that changes a module boundary, a table, a contract or a shared pattern is `--architectural`, and becomes a decision (`/botsman decide new`, then `--promote Rn --to <DECISION>`) before the task is done.
 
 ## Building with agents
@@ -137,8 +139,12 @@ The [orchestration guide](../../.claude/skills/botsman/references/orchestration.
 | `botsman-specialist` when needed | An unresolved question, relevant rules and callers | Evidence, suggested test and open decisions |
 | `botsman-implementer` | `botsman brief` and the plan | `DONE`, `DONE_WITH_CONCERNS`, `NEEDS_CONTEXT` or `BLOCKED` |
 | `botsman-reviewer` | `botsman review-pack` and the diff | `APPROVED`, or `CHANGES_REQUESTED` with blocking and minor findings |
+| `botsman-candidate`, only in a Regatta | Its card, the brief and the plan | A commit in its own worktree, and a report |
+| `botsman-evaluator`, only in a Regatta | The evaluation pack and every diff | `WINNER`, `TIE` or `NO_WINNER`, with reasons |
 
 For an approved agent build, follow the [build loop](../../.claude/skills/botsman/references/build.md). The implementer checks the task diff once for simplifications and avoidable work after tests pass. With config `build.mode` set to `inline`, the main session implements the plan itself under the implementer's rules, and the reviews stay with fresh agents. At least two independent review rounds follow (config `build.min_reviews`), with fixes and rechecks within the caps in `.botsman/config.json`. A small task is built in the main session without a pod and gets one review round (config `small.min_reviews`). The orchestrator records the refactor outcome and reviews in the ledger. The CLI checks AC evidence and plan coverage. Human review remains optional. Use `botsman-planner` for epic breakdown and `botsman-verifier` for a merged epic's exit criteria.
+
+For a task with several reasonable solutions, `/botsman regatta <ID>` lets two or more agents build it from the same commit. The script checks every result the same way, an evaluator compares the ones that pass, and the person chooses. The chosen commits go onto the one task branch, and the review rounds, the gates and `done` follow as usual.
 
 ## Definition of Ready
 

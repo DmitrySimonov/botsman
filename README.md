@@ -54,6 +54,8 @@ Nothing is saved until you say yes.
 
 Merging the pull request closes the task, and the tasks that waited for it become ready.
 
+**For a hard task with more than one good solution**, `/botsman regatta ORD-01` lets several agents build it from the same commit, without seeing each other. Every result goes through the same tests, you get a comparison, and you choose one or none. Then the review goes on as usual. The agents can be different ones: `botsman agents` shows what is installed on your computer, such as Claude Code and Codex, and proposes a mix of models. When nobody knows the way yet, `/botsman regatta ideas ORD-01` first collects ideas, each with a small experiment.
+
 **For a bug or a small fix**, skip the planning: `/botsman add "Fix rounding of totals"`, then `take` and `done`.
 
 ## Install
