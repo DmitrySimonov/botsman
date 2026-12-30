@@ -23,6 +23,38 @@ There are two rounds, and a task may need one, both or none:
 
 Below, `botsman` stands for `node tools/botsman/botsman.mts`. `botsman regatta status <TASK>` always names the next step: follow it when in doubt.
 
+## Step labels
+
+For `regatta ideas`. Title: `Ideas for <TASK>`
+
+1. Describe the problem without a solution
+2. Agree on the agents
+3. Let the agents look for ideas
+4. Sort and check the ideas
+5. Show at most three ideas
+
+For `regatta` and `regatta resume`. Title: `Regatta for <TASK>`
+
+1. Agree on the agents
+2. Prepare the plan and get it approved
+3. Write the shared tests
+4. Let the agents build their candidates
+5. Check the candidates
+6. Compare the candidates
+7. Show the report and ask which one to adopt
+
+Leave out the comparison when no candidate passes the checks. On `resume`, show the steps that `regatta status` proves as finished.
+
+For `regatta adopt`. Title: `Adopting <C> for <TASK>`
+
+1. Move the candidate to the task branch
+2. Add the hidden checks and collect evidence
+3. Review 1 and fixes
+4. Review 2 and fixes
+5. Final checks and handoff
+
+The review lines follow [build.md](build.md#step-labels). The other subcommands are one step and need no list.
+
 ## Who works
 
 `botsman agents` shows the coding agents on this computer: programs that are installed and signed in, such as Claude Code and Codex, with their models, what their fence holds, and a proposal. botsman installs nothing, signs in nowhere and stores no keys.

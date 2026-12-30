@@ -7,6 +7,7 @@ Versions follow semantic versioning. The format of the project files and of the 
 ### Added
 - **No dead ends.** When nothing is ready, `next` ends with "What to do now": what is in the way (no epics, an epic without a discussion or tasks, an open decision or question, work in review) and the command for it. In `--json` it is `way_on`. The session start names the first of these steps.
 - An unknown epic or task, and `epic` in a project without epics, say what exists or what to run first.
+- **The same step labels on every run.** Where the app shows a list of steps, `build`, `take`, `done` and `regatta` use fixed labels from the skill, in the language of the person.
 
 ### Changed
 - `gate breakdown` fails when the goal, the scope or the exit criteria of an epic without tasks still have the text of the template or are empty. It warns when the project has no requirement criteria.
