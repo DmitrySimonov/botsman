@@ -23,6 +23,14 @@ function adopted(p: Project, sha: string, log = TWO) {
   assert.match(again, /C02 is already adopted as [0-9a-f]{9}\. Nothing to do/);
   assert.deepEqual(subjects(p), log);
 }
+/** Shell: walks up from $at to the script and collects the processes in $chain. Node 24 on Linux is called MainThread. It
+ *  gives up at the top, so that a name nobody thought of fails the test and does not hang it. */
+const UP_TO_NODE = `while :; do
+  [ "\${at:-0}" -gt 1 ] || { echo 'no node process above this one' >&2; exit 1; }
+  chain="$chain $at"
+  case "$(ps -o comm= -p $at)" in *node*|MainThread) break;; esac
+  at=$(ps -o ppid= -p $at | tr -d ' ')
+done`;
 /** A git hook that kills git and the script around it, once. */
 function bomb(p: Project, hook: string) {
   p.write('.botsman/work/armed', '');
@@ -30,7 +38,7 @@ function bomb(p: Project, hook: string) {
 [ -f '${p.dir}/.botsman/work/armed' ] || exit 0
 rm '${p.dir}/.botsman/work/armed'
 chain=""; at=$PPID
-while :; do chain="$chain $at"; case "$(ps -o comm= -p $at)" in *node*) break;; esac; at=$(ps -o ppid= -p $at | tr -d ' '); done
+${UP_TO_NODE}
 kill -9 $chain
 `);
   p.git('config', 'core.hooksPath', join(p.dir, '.git/hooks'));
@@ -126,7 +134,7 @@ test('killed while git writes the files of the task branch: they are recognised,
   p.write('.botsman/work/filter.sh', `#!/bin/sh
 if [ -f '${p.dir}/.botsman/work/armed' ] && [ "$(pwd -P)" = "$(cd '${p.dir}' && pwd -P)" ]; then
   rm '${p.dir}/.botsman/work/armed'; chain=""; at=$PPID
-  while :; do chain="$chain $at"; case "$(ps -o comm= -p $at)" in *node*) break;; esac; at=$(ps -o ppid= -p $at | tr -d ' '); done
+  ${UP_TO_NODE}
   kill -9 $chain; exit 1
 fi
 cat
